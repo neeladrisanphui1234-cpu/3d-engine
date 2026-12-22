@@ -3,6 +3,7 @@ import type {
   EvaluatedTacHudStat,
   EvaluatedTacLensSmear,
   EvaluatedTacRadar,
+  EvaluatedTacSignalLost,
   EvaluatedTacVoxMap,
   TacCalloutSize,
   TacFilterMode,
@@ -163,6 +164,7 @@ export interface TacOverlaySnapshot {
   fallbackTicker?: { label: string; valueText: string } | null;
   blueprintMode?: boolean;
   isLandscape?: boolean;
+  signalLost?: EvaluatedTacSignalLost | null;
 }
 
 export const EMPTY_TAC_OVERLAY: TacOverlaySnapshot = {
@@ -421,6 +423,7 @@ export function drawTacOverlaysToCanvas(
     attemptBadge = null,
     fallbackTicker = null,
     blueprintMode = false,
+    signalLost = null,
   } = snapshot;
   const s = width / 360; // scale cleanly from 9:16 design base to 720x1280 or any resolution
   const isThermalHud = isFlir || filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK';
@@ -832,6 +835,44 @@ export function drawTacOverlaysToCanvas(
   if (lensSmear) {
     drawLensSmearToCanvas(ctx, width, height, lensSmear);
   }
+
+  // 6) SIGNAL_LOST TV static / glitch cut overlay (deterministic per-frame bands)
+  if (signalLost && signalLost.opacity > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, signalLost.opacity));
+    ctx.fillStyle = '#090d14';
+    ctx.fillRect(0, 0, width, height);
+
+    const frameSeed = Math.floor(signalLost.age * 24);
+    const bandCount = 36;
+    const bandH = height / bandCount;
+    for (let i = 0; i < bandCount; i++) {
+      const hVal = Math.abs(Math.sin((i + 1) * 12.9898 + frameSeed * 78.233)) % 1;
+      const lum = Math.round(28 + hVal * 185);
+      ctx.fillStyle = i % 7 === frameSeed % 7 ? 'rgba(56,189,248,0.28)' : `rgb(${lum},${lum},${lum})`;
+      ctx.globalAlpha = signalLost.opacity * (0.14 + hVal * 0.24);
+      ctx.fillRect(0, i * bandH, width, bandH * 0.72);
+    }
+
+    // Center card
+    ctx.globalAlpha = signalLost.opacity;
+    const label = (signalLost.text || 'PLEASE STAND BY').toUpperCase();
+    const boxW = Math.min(width * 0.8, Math.max(190 * s, label.length * 14 * s));
+    const boxH = 44 * s;
+    const bx = (width - boxW) * 0.5;
+    const by = (height - boxH) * 0.5;
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.94)';
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = Math.max(1.5, 2 * s);
+    ctx.strokeRect(bx, by, boxW, boxH);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = `800 ${(13 * s).toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, width * 0.5, height * 0.5, boxW - 18 * s);
+    ctx.restore();
+  }
 }
 
 export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot }) => {
@@ -858,6 +899,7 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
     fallbackTicker = null,
     blueprintMode = false,
     isLandscape = false,
+    signalLost = null,
   } = snapshot;
   const isThermalHud = isFlir || filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK';
   const thermalBlack = filterMode === 'FLIR_BLACK';
@@ -927,6 +969,7 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
     !radar &&
     !lensSmear &&
     !voxMap &&
+    !signalLost &&
     callouts.length === 0 &&
     locks.length === 0
   ) {
@@ -1200,6 +1243,27 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
       {/* 5) Wet brown + blue LENS_SMEAR glass splatters */}
       {lensSmear && (
         <canvas ref={smearCanvasRef} className="absolute inset-0 w-full h-full" />
+      )}
+
+      {/* 6) SIGNAL_LOST TV static / glitch cut overlay */}
+      {signalLost && signalLost.opacity > 0.01 && (
+        <div
+          className="absolute inset-0 z-30 flex items-center justify-center bg-[#090d14]/95 select-none"
+          style={{
+            opacity: signalLost.opacity,
+            backgroundImage:
+              'repeating-linear-gradient(0deg, rgba(255,255,255,0.09) 0px, rgba(255,255,255,0.09) 2px, rgba(0,0,0,0.22) 2px, rgba(0,0,0,0.22) 5px)',
+          }}
+        >
+          <div className="border-2 border-amber-400 bg-slate-950/95 px-5 py-3 text-center shadow-2xl">
+            <div className="font-mono text-[10px] font-bold tracking-[0.28em] text-amber-400 uppercase">
+              SIGNAL LOST
+            </div>
+            <div className="mt-1 font-mono text-sm font-extrabold tracking-widest text-white uppercase">
+              {signalLost.text || 'PLEASE STAND BY'}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

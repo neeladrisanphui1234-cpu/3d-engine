@@ -2014,14 +2014,34 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       [-12.6, 17.4, false, 1.45],
       [2.2, 19.6, false, 1.55],
     ];
+    // Compute main base pad AABB from non-prop ground spawns so rocks never clip inside the base
+    const groundSpawns = timeline.spawns.filter(
+      (sp) => sp.team !== 'prop' && sp.pos.y <= 3.5,
+    );
+    const hasBasePad = groundSpawns.length >= 2;
+    let baseMinX = Infinity;
+    let baseMaxX = -Infinity;
+    let baseMinZ = Infinity;
+    let baseMaxZ = -Infinity;
+    if (hasBasePad) {
+      for (let g = 0; g < groundSpawns.length; g++) {
+        const sp = groundSpawns[g];
+        baseMinX = Math.min(baseMinX, sp.pos.x - 3.0);
+        baseMaxX = Math.max(baseMaxX, sp.pos.x + 3.0);
+        baseMinZ = Math.min(baseMinZ, sp.pos.z - 3.0);
+        baseMaxZ = Math.max(baseMaxZ, sp.pos.z + 3.0);
+      }
+    }
     for (let i = 0; i < propAnchors.length; i++) {
       const [px, pz, isBarrier, sc] = propAnchors[i];
       if (isBarrier && !allowBarriers) continue;
       if (!isBarrier && !allowRocks) continue;
       if (timeline.terrain === 'beach_coast' && px <= 2.5) continue;
-      // Skip any prop accidentally overlapping a spawned unit
-      const tooClose = timeline.spawns.some((sp) => Math.hypot(sp.pos.x - px, sp.pos.z - pz) < 4.0);
-      if (tooClose) continue;
+      // Skip any prop within 6m of a spawned unit footprint or inside the main base pad
+      const tooClose = timeline.spawns.some((sp) => Math.hypot(sp.pos.x - px, sp.pos.z - pz) < 6.0);
+      const insideBasePad =
+        hasBasePad && px >= baseMinX && px <= baseMaxX && pz >= baseMinZ && pz <= baseMaxZ;
+      if (tooClose || insideBasePad) continue;
       const gY = sampleGroundHeight(timeline.terrain, px, pz);
       const prop = new THREE.Mesh(isBarrier ? barrierGeo : rockGeo, isBarrier ? barrierMat : rockMat);
       prop.castShadow = true;
@@ -2445,6 +2465,24 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       }
     }
 
+    // Clear/fade lingering intercept smoke & crashed air wrecks during SIGNAL_LOST, PACK_UP, or ORBIT_360
+    const hasSignalLost = Boolean(frame.activeSignalLost);
+    let earliestPackUpT = Infinity;
+    for (let oi = 0; oi < timeline.orders.length; oi++) {
+      const ord = timeline.orders[oi];
+      if (ord.kind === 'PACK_UP' && frame.t >= ord.t && ord.t < earliestPackUpT) {
+        earliestPackUpT = ord.t;
+      }
+    }
+    const hasPackUp = earliestPackUpT < Infinity;
+    const isOrbit360 = frame.camera.preset === 'ORBIT_360';
+    const smokeClearScale = hasSignalLost
+      ? 0
+      : hasPackUp
+        ? Math.max(0, 1 - (frame.t - earliestPackUpT) / 0.6)
+        : 1;
+    const hideCrashedAirWreck = hasSignalLost || hasPackUp || isOrbit360;
+
     // 2) Drive all units strictly from evaluateTacAtTime(timeline, t)
     let wreckSmokeIdx = 0;
     let crashSmokeIdx = 0;
@@ -2458,9 +2496,14 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       const vis = unitVisuals.get(u.id);
       if (!vis) continue;
 
-      vis.root.visible = u.visible;
-      vis.ring.visible = u.visible && vis.showRingBase;
-      if (!u.visible) continue;
+      const isSettledAirWreck =
+        !u.alive &&
+        u.isAirCrash &&
+        (u.crashGrounded || wreckStates.get(u.id)?.wreckState === 'settled');
+      const suppressWreck = hideCrashedAirWreck && isSettledAirWreck;
+      vis.root.visible = u.visible && !suppressWreck;
+      vis.ring.visible = u.visible && vis.showRingBase && !suppressWreck;
+      if (!u.visible || suppressWreck) continue;
 
       const hRig = vis.fallbackGroup.userData.stylizedHumanRig as StylizedHumanRig | undefined;
       if (hRig && u.alive) {
@@ -2507,9 +2550,10 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         }
       }
 
-      // Retract f16_lowpoly.glb landing gear wheels whenever airborne (y > 2)
+      // Retract f16_lowpoly.glb landing gear wheels whenever airborne (y > 1.0m AGL)
       if (vis.landingGearNodes.length > 0) {
-        const showGear = u.pos.y <= 2;
+        const gearGroundY = sampleGroundHeight(frame.terrain, u.pos.x, u.pos.z);
+        const showGear = u.pos.y - gearGroundY <= 1.0;
         for (let g = 0; g < vis.landingGearNodes.length; g++) {
           vis.landingGearNodes[g].visible = showGear;
         }
@@ -2593,8 +2637,8 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           }
         }
 
-        // Landing gear: retract/hide whenever airborne (y > 2)
-        const showAutoGear = u.pos.y <= 2;
+        // Landing gear: retract/hide whenever airborne (y > 1.0m AGL)
+        const showAutoGear = u.pos.y - unitGroundYForRig <= 1.0;
         for (let g = 0; g < activeRig.gear.length; g++) {
           const ref = activeRig.gear[g];
           ref.node.visible = showAutoGear ? ref.origVisible : false;
@@ -2800,11 +2844,11 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       }
 
       // Continuous dark smoke + ember trail along the exact ballistic path of falling aircraft
-      if (u.isAirCrash && u.destroyedAt !== null && u.destroyPos !== null) {
+      if (smokeClearScale > 0.01 && u.isAirCrash && u.destroyedAt !== null && u.destroyPos !== null) {
         const groundFade =
-          u.crashGrounded && u.crashGroundAt !== null
+          (u.crashGrounded && u.crashGroundAt !== null
             ? Math.max(0, 1 - (frame.t - u.crashGroundAt) / 2.2)
-            : 1;
+            : 1) * smokeClearScale;
         if (groundFade > 0.01 && u.crashDt > 0.01) {
           const trailSpan = Math.min(u.crashDt, 1.35);
           for (let k = 0; k < CRASH_TRAIL_SAMPLES; k++) {
@@ -2857,7 +2901,12 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       // Volumetric-feeling layered billowing smoke (dark soot core + larger lighter outer drift)
       const wsSmoke = wreckStates.get(u.id);
       const isSettledWreck = Boolean(wsSmoke && wsSmoke.wreckState === 'settled');
-      if (!u.alive && u.deadAtSec !== null && (!u.isAirCrash || u.crashGrounded || isSettledWreck)) {
+      if (
+        smokeClearScale > 0.01 &&
+        !u.alive &&
+        u.deadAtSec !== null &&
+        (!u.isAirCrash || u.crashGrounded || isSettledWreck)
+      ) {
         const smokeStart = isSettledWreck && wsSmoke
           ? wsSmoke.settledAtT
           : u.isAirCrash && u.crashGroundAt !== null
@@ -2894,7 +2943,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           coreSpr.scale.set(coreSz, coreSz, 1);
           const cMat = coreSpr.material as THREE.SpriteMaterial;
           cMat.color.setHex(cyc < 0.2 ? 0x2a1f18 : 0x181b20);
-          cMat.opacity = Math.max(0, Math.sin(cyc * Math.PI) * 0.76);
+          cMat.opacity = Math.max(0, Math.sin(cyc * Math.PI) * 0.76 * smokeClearScale);
 
           // Larger lighter billowing outer drift envelope
           const outerSz = 1.75 + cyc * 4.45;
@@ -2907,7 +2956,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           outerSpr.scale.set(outerSz, outerSz, 1);
           const oMat = outerSpr.material as THREE.SpriteMaterial;
           oMat.color.setHex(cyc < 0.28 ? 0x706256 : 0x67707c);
-          oMat.opacity = Math.max(0, Math.sin(cyc * Math.PI) * 0.4);
+          oMat.opacity = Math.max(0, Math.sin(cyc * Math.PI) * 0.4 * smokeClearScale);
         }
       }
     }
@@ -3725,9 +3774,21 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       contrailPool[i].visible = false;
     }
 
-    // 6) Lingering impact fireball + shockwave + rising smoke columns
+    // 6) Lingering impact fireball + shockwave + rising smoke columns (faded/cleared on SIGNAL_LOST / PACK_UP)
     for (const { rig, t: evT } of impactRigs.values()) {
       updateLingeringImpactFx(rig, frame.t, evT);
+      if (smokeClearScale <= 0.02) {
+        rig.group.visible = false;
+        rig.flashLight.intensity = 0;
+      } else if (smokeClearScale < 0.999) {
+        for (let s = 0; s < rig.smokeSprites.length; s++) {
+          (rig.smokeSprites[s].material as THREE.SpriteMaterial).opacity *= smokeClearScale;
+        }
+        (rig.fireball.material as THREE.SpriteMaterial).opacity *= smokeClearScale;
+        (rig.fireballCore.material as THREE.SpriteMaterial).opacity *= smokeClearScale;
+        (rig.shockRing.material as THREE.MeshBasicMaterial).opacity *= smokeClearScale;
+        rig.flashLight.intensity *= smokeClearScale;
+      }
     }
 
     // 7) Drive Camera strictly from evaluated camera preset & keep skyDome centered on camera

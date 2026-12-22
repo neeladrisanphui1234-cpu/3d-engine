@@ -106,6 +106,10 @@ import {
   buildEpisodeEventsExportJson,
   type EpisodeBeatDescriptor,
 } from '../sim/dioramaEpisodePlayer';
+import {
+  buildProductionAudioCueSidecar,
+  downloadAudioCueSidecar,
+} from '../capture/audioCueSidecar';
 import { generateScriptAndVoiceover } from '../capture/DirectorAiClient';
 import {
   copySceneAuditReport,
@@ -2397,9 +2401,12 @@ export function ProductionTab({
     setStatus(next ? 'Batch paused — finishing current clip…' : 'Resuming batch extraction…');
   };
 
-  const exportMp4 = async () => {
+  const runExportMp4 = async (quality: '360p' | '480p' | '1080p60') => {
     if (exportingRef.current) return;
     stopPreviewVo();
+    const is360 = quality === '360p';
+    const is480 = quality === '480p';
+    const isDraft = is360 || is480;
     const activeShots: ShotCue[] =
       mode === 'sequence' && pacedShots.length
         ? pacedShots
@@ -2419,19 +2426,52 @@ export function ProductionTab({
     setExporting(true);
     setExportProgress(0.01);
     const exportSilent = silentExportRef.current;
-    setStatus(exportSilent ? 'Starting 60fps Silent Video-Only MP4 export…' : 'Starting 60fps MP4+AAC export…');
+    const targetFps = isDraft ? 30 : 60;
+    const targetBitrate = is360 ? 1_500_000 : is480 ? 3_000_000 : 16_000_000;
+    const isLandscape = aspectRatioRef.current === '16:9';
+    const presetWidth = is360
+      ? isLandscape
+        ? 640
+        : 360
+      : is480
+        ? isLandscape
+          ? 854
+          : 480
+        : undefined;
+    const presetHeight = is360
+      ? isLandscape
+        ? 360
+        : 640
+      : is480
+        ? isLandscape
+          ? 480
+          : 854
+        : undefined;
+    const presetLabel = is360 ? '360p' : is480 ? '480p' : '1080p60';
+    setStatus(
+      isDraft
+        ? `Starting ${presetLabel} (${presetWidth}×${presetHeight} @ 30fps, ${(targetBitrate / 1_000_000).toFixed(1)} Mbps)…`
+        : exportSilent
+          ? 'Starting 60fps Silent Video-Only MP4 export…'
+          : 'Starting 60fps MP4+AAC export…',
+    );
 
-    const ratioTag = aspectRatioRef.current === '16:9' ? '_16x9' : '';
+    const ratioTag = isLandscape ? '_16x9' : '';
+    const qualityTag = is360 ? '_360p' : is480 ? '_480p' : '';
     const filename =
       mode === 'sequence' && pacedShots.length
-        ? `${theaterId}_${pacing}_${pacedShots.length}beats_60fps${ratioTag}.mp4`
-        : `${String(def.index).padStart(2, '0')}_${sceneId}${ratioTag}.mp4`;
+        ? `${theaterId}_${pacing}_${pacedShots.length}beats_${targetFps}fps${ratioTag}${qualityTag}.mp4`
+        : `${String(def.index).padStart(2, '0')}_${sceneId}${ratioTag}${qualityTag}.mp4`;
 
     try {
       const res = await exportProductionMp4({
         shots: activeShots,
         themes: themesRef.current,
-        fps: 60,
+        fps: targetFps,
+        videoBitsPerSecond: targetBitrate,
+        width: presetWidth,
+        height: presetHeight,
+        skipAudioMastering: isDraft,
         pacing: pacingRef.current,
         voxStyle: voxStyleRef.current,
         scenarioId: activeScenarioRef.current,
@@ -2456,7 +2496,7 @@ export function ProductionTab({
       setLastDownload({ url, filename });
 
       setStatus(
-        `MP4 + events JSON ready · ${res.durationSec}s @ ${res.fps}fps · ${res.videoCodec}${
+        `${isDraft ? `${presetLabel} MP4` : 'MP4'} + events JSON ready · ${res.durationSec}s @ ${res.fps}fps · ${res.videoCodec}${
           res.audioCodec ? ` + ${res.audioCodec}` : ' (silent)'
         } · ${(res.blob.size / (1024 * 1024)).toFixed(2)} MB`,
       );
@@ -2464,13 +2504,17 @@ export function ProductionTab({
       setStatus(
         ctrl.signal.aborted
           ? 'Export cancelled.'
-          : `MP4 export failed: ${err instanceof Error ? err.message : 'WebCodecs error'}`,
+          : `${presetLabel} export failed: ${err instanceof Error ? err.message : 'WebCodecs error'}`,
       );
     } finally {
       exportAbortRef.current = null;
       setExporting(false);
     }
   };
+
+  const exportMp4 = () => runExportMp4('1080p60');
+  const export360pMp4 = () => runExportMp4('360p');
+  const export480pMp4 = () => runExportMp4('480p');
 
   /**
    * Render Batch Grid (Per-Beat Clips):
@@ -2535,6 +2579,7 @@ export function ProductionTab({
           shots: [{ ...beat, durationSec: beatDur }],
           themes: beatThemes,
           fps: 60,
+          videoBitsPerSecond: 16_000_000,
           seed: 0x517cc1b7 + (i + 1) * 7919,
           pacing: pacingRef.current,
           voxStyle: voxStyleRef.current,
@@ -2748,6 +2793,7 @@ export function ProductionTab({
           shots: [{ sceneId: item.id, durationSec: clipDur }],
           themes: themesRef.current,
           fps: 60,
+          videoBitsPerSecond: 16_000_000,
           seed: 0x517cc1b7 + item.index * 9973,
           pacing: pacingRef.current,
           voxStyle: voxStyleRef.current,
@@ -5205,17 +5251,95 @@ export function ProductionTab({
                   </div>
 
                   <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-1 min-w-[240px] gap-1.5">
+                      <button
+                        type="button"
+                        disabled={exporting || planning}
+                        onClick={export360pMp4}
+                        title="Export 360p (360×640 in 9:16 / 640×360 in 16:9) @ 30fps, 1.5 Mbps"
+                        className="min-h-[46px] rounded-xl border border-amber-500/50 bg-amber-950/70 px-3 text-xs font-semibold text-amber-100 transition hover:bg-amber-900/80 disabled:opacity-40"
+                      >
+                        360p
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exporting || planning}
+                        onClick={export480pMp4}
+                        title="Export 480p (480×854 in 9:16 / 854×480 in 16:9) @ 30fps, 3.0 Mbps"
+                        className="min-h-[46px] rounded-xl border border-sky-500/50 bg-sky-950/70 px-3 text-xs font-semibold text-sky-100 transition hover:bg-sky-900/80 disabled:opacity-40"
+                      >
+                        480p
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exporting || planning}
+                        onClick={exportMp4}
+                        title="Master export 1080p60 (1080×1920 in 9:16 / 1920×1080 in 16:9) @ 60fps, 16 Mbps"
+                        className="min-h-[46px] flex-1 rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+                      >
+                        {exporting && !batch.active
+                          ? `Rendering MP4 (${Math.round(exportProgress * 100)}%)…`
+                          : silentExport
+                            ? '1080p60 (Silent)'
+                            : '1080p60'}
+                      </button>
+                    </div>
                     <button
                       type="button"
                       disabled={exporting || planning}
-                      onClick={exportMp4}
-                      className="min-h-[46px] flex-1 rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+                      onClick={() => {
+                        const activeShots =
+                          mode === 'sequence' && pacedShots.length
+                            ? pacedShots
+                            : [{ sceneId, durationSec: getSceneById(sceneId).durationSec }];
+                        const rawEvents = collectTimelineExportEvents(
+                          activeShots,
+                          pacingRef.current,
+                          eraRef.current,
+                        );
+                        let cursor = 0;
+                        const mappedShots = activeShots.map((sh) => {
+                          const defSh = getSceneById(sh.sceneId);
+                          const dur = resolvePacedDuration(
+                            defSh.durationSec,
+                            pacingRef.current,
+                            sh.voBuffer?.duration,
+                          );
+                          const start = cursor;
+                          cursor += dur;
+                          return {
+                            start,
+                            end: cursor,
+                            camType: sh.cameraPreset ?? 'WIDE',
+                            targetId: sh.sceneId,
+                            voText: sh.voText,
+                            speaker: null,
+                          };
+                        });
+                        const sidecar = buildProductionAudioCueSidecar({
+                          scene: stageTitle || sceneId,
+                          durationSec: cursor || total,
+                          terrain: def.archetype || 'desert_dunes',
+                          aspect: aspectRatio,
+                          fps: 60,
+                          width: canvasDims.width,
+                          height: canvasDims.height,
+                          shots: mappedShots,
+                          events: rawEvents.map((ev) => ({
+                            t: ev.timeSec,
+                            type: ev.type,
+                            detail: ev.detail,
+                            intensity: ev.sfxGain,
+                          })),
+                        });
+                        const fname = downloadAudioCueSidecar(sidecar);
+                        setStatus(`Saved ${fname} (${sidecar.events.length} events, ${sidecar.shots.length} shots)`);
+                        showToast('info', `Downloaded ${fname}`);
+                      }}
+                      title="Instantly download <scene>_audio_cue.json without re-rendering video"
+                      className="min-h-[46px] rounded-xl border border-cyan-500/50 bg-cyan-950/70 px-3.5 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-900/80 disabled:opacity-40"
                     >
-                      {exporting && !batch.active
-                        ? `Rendering MP4 (${Math.round(exportProgress * 100)}%)…`
-                        : silentExport
-                          ? 'Render Silent MP4'
-                          : 'Render 60fps MP4'}
+                      Export Cue JSON Only
                     </button>
                     <button
                       type="button"

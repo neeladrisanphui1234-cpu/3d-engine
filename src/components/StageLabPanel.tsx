@@ -243,12 +243,14 @@ function projectTacOverlaySnapshot(
   const xrayActive = Boolean(frame.activeXray || opts?.xrayOverride);
   const radar = frame.activeRadar;
   const lensSmear = frame.activeLensSmear;
+  const signalLost = frame.activeSignalLost ?? null;
   const voxMap = frame.activeVoxMap;
   const callouts: ProjectedTacCallout[] = [];
   const locks: ProjectedTacLockOn[] = [];
   const silhouettes: ProjectedTacSilhouette[] = [];
 
   const isLandscapeCam = (camera.aspect || 9 / 16) > 1.05;
+  const hasTopLeftHud = Boolean(frame.activeHudStat || toggles.costTicker);
   for (let i = 0; i < frame.activeCallouts.length; i++) {
     const co = frame.activeCallouts[i];
     _tacProjVec.set(co.worldPos.x, co.worldPos.y, co.worldPos.z).project(camera);
@@ -260,7 +262,15 @@ function projectTacOverlaySnapshot(
     const minYPct = isLandscapeCam ? 13 : 15;
     const maxYPct = isLandscapeCam ? 82 : 70;
     const xPct = Math.max(6, Math.min(maxXPct, offsetX));
-    const yPct = Math.max(minYPct, Math.min(maxYPct, rawY - 4));
+    let yPct = Math.max(minYPct, Math.min(maxYPct, rawY - 4));
+    // Keep CALLOUT boxes clear of the top-left HUD_STAT / BASE COST rectangle
+    if (
+      hasTopLeftHud &&
+      xPct < (isLandscapeCam ? 28 : 48) &&
+      yPct < (isLandscapeCam ? 24 : 26)
+    ) {
+      yPct = Math.min(maxYPct, Math.max(yPct, isLandscapeCam ? 25 : 27));
+    }
     callouts.push({
       id: co.id,
       text: co.text,
@@ -351,7 +361,8 @@ function projectTacOverlaySnapshot(
     : fallbackTicker
       ? `fb:${fallbackTicker.valueText}`
       : '';
-  const sig = `${isFlir ? 1 : 0}|${flirGun}|${filterMode ?? ''}|${filterCss}|${Math.round(hudAlt)}|${Math.round(hudRng)}|${isMapZoom ? 1 : 0}|${xrayActive ? 1 : 0}|${hsSig}|${radarSig}|${smearSig}|${voxMapSig}|${coSig}|${lkSig}|${mkSig}|${silSig}|${toggleSig}`;
+  const sigLostSig = signalLost ? `${signalLost.id}:${Math.round(signalLost.age * 24)}` : '';
+  const sig = `${isFlir ? 1 : 0}|${flirGun}|${filterMode ?? ''}|${filterCss}|${Math.round(hudAlt)}|${Math.round(hudRng)}|${isMapZoom ? 1 : 0}|${xrayActive ? 1 : 0}|${hsSig}|${radarSig}|${smearSig}|${voxMapSig}|${coSig}|${lkSig}|${mkSig}|${silSig}|${toggleSig}|${sigLostSig}`;
 
   return {
     snapshot: {
@@ -377,6 +388,7 @@ function projectTacOverlaySnapshot(
       fallbackTicker,
       blueprintMode,
       isLandscape: isLandscapeCam,
+      signalLost,
     },
     sig,
   };

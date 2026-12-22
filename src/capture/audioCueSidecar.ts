@@ -338,6 +338,25 @@ export function buildTacAudioCueSidecar(
     });
   }
 
+  // Emit explicit @<t> SIGNAL_LOST glitch-cut cues
+  if (timeline.signalLosts && timeline.signalLosts.length > 0) {
+    for (const sig of timeline.signalLosts) {
+      const t = r2(sig.t);
+      const cam = camAt(t);
+      events.push({
+        t,
+        type: 'SIGNAL_LOST',
+        unitId: null,
+        secondaryId: null,
+        weapon: sig.text,
+        speed: null,
+        damage: null,
+        camDistanceM: r2(dist3(cam.pos, cam.target)),
+        intensity: 1.0,
+      });
+    }
+  }
+
   // Emit SIGNAL_LOST when transitioning into/out of FLIR/NVG glitch-style filters
   for (const flt of timeline.filters) {
     if (flt.mode === 'NONE') continue;
@@ -558,6 +577,93 @@ export function buildSandboxAudioCueSidecar(
     voAndCaptions: [],
     sfxHints: [],
   };
+}
+
+/** Build a Batch E2 `<scene>_audio_cue.json` sidecar directly from ProductionTab shots & events. */
+export function buildProductionAudioCueSidecar(params: {
+  scene: string;
+  durationSec: number;
+  terrain: string;
+  aspect: '9:16' | '16:9';
+  fps: number;
+  width: number;
+  height: number;
+  mood?: string;
+  shots: Array<{
+    start: number;
+    end: number;
+    camType: string;
+    targetId?: string | null;
+    voText?: string;
+    speaker?: string | null;
+  }>;
+  events: Array<{
+    t: number;
+    type: string;
+    detail?: string;
+    intensity?: number;
+  }>;
+}): AudioCueSidecar {
+  const meta: AudioCueSidecarMeta = {
+    scene: params.scene || 'production_export',
+    durationSec: r2(params.durationSec),
+    fps: params.fps,
+    width: params.width,
+    height: params.height,
+    aspect: params.aspect,
+    mood: params.mood ?? 'daylight_desert',
+    terrain: params.terrain || 'desert_dunes',
+  };
+  const shots: AudioCueSidecarShot[] = params.shots.map((s) => ({
+    start: r2(s.start),
+    end: r2(s.end),
+    camType: s.camType || 'WIDE',
+    targetId: s.targetId ?? null,
+    distanceM: 28,
+    fov: 44,
+    blueprintMode: false,
+  }));
+  const voAndCaptions: AudioCueSidecarVo[] = params.shots
+    .filter((s) => s.voText && s.voText.trim())
+    .map((s) => ({
+      start: r2(s.start),
+      end: r2(s.end),
+      text: s.voText!.trim(),
+      speaker: s.speaker ?? null,
+    }));
+  const mapEvtType = (raw: string): AudioCueEventType => {
+    const u = raw.toUpperCase();
+    if (u.includes('DROP')) return 'DROP_IN';
+    if (u.includes('PACK')) return 'PACK_UP';
+    if (u.includes('SIGNAL') || u.includes('GLITCH')) return 'SIGNAL_LOST';
+    if (u.includes('LOCK')) return 'LOCK';
+    if (u.includes('EVADE') || u.includes('FLYBY')) return 'EVADE';
+    if (u.includes('WRECK')) return 'WRECK';
+    if (u.includes('EXPLODE') || u.includes('BOOM')) return 'EXPLODE';
+    if (u.includes('HIT')) return 'HIT';
+    if (u.includes('IMPACT')) return 'IMPACT';
+    if (u.includes('SPAWN')) return 'SPAWN';
+    return 'FIRE';
+  };
+  const events: AudioCueSidecarEvent[] = params.events
+    .map((e) => ({
+      t: r2(e.t),
+      type: mapEvtType(e.type),
+      unitId: null,
+      secondaryId: null,
+      weapon: e.detail ?? null,
+      speed: null,
+      damage: null,
+      camDistanceM: 24,
+      intensity: r2(Math.max(0.2, Math.min(1.6, e.intensity ?? 0.9))),
+    }))
+    .sort((a, b) => a.t - b.t || a.type.localeCompare(b.type));
+  const sfxHints: AudioCueSidecarSfxHint[] = events.map((ev) => ({
+    t: ev.t,
+    tag: deriveSfxTag(ev),
+    gainDb: gainDbFromDistanceAndIntensity(ev.camDistanceM, ev.intensity),
+  }));
+  return { meta, shots, events, hud: [], voAndCaptions, sfxHints };
 }
 
 /** Trigger browser download of `<scene>_audio_cue.json`. */

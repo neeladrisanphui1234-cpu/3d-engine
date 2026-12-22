@@ -34,6 +34,8 @@ export interface DeterministicRecordOptions {
   stepAndRenderFrame: (fixedDt: number) => StepTelemetrySnapshot;
   totalFrames?: number;
   fps?: number;
+  targetWidth?: number;
+  targetHeight?: number;
   videoBitsPerSecond?: number;
   audioBitsPerSecond?: number;
   audioBuffer?: AudioBuffer | null;
@@ -186,6 +188,8 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
     stepAndRenderFrame,
     totalFrames = 300,
     fps = 60,
+    targetWidth,
+    targetHeight,
     videoBitsPerSecond,
     audioBitsPerSecond = TARGET_AUDIO_BITRATE_BPS,
     audioBuffer = null,
@@ -200,33 +204,43 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
   };
 
   const promise = (async (): Promise<CapturedClip> => {
-    const width = canvas.width;
-    const height = canvas.height;
-    const requestedBitrate =
-      videoBitsPerSecond ?? (fps >= 60 || Math.max(width, height) >= 1920 ? 16_000_000 : 8_000_000);
-    const config = await selectSupportedEncoderConfig(width, height, fps, requestedBitrate);
-    if (config?.warning) {
-      console.warn(`[ClipRecorder] ${config.warning}`);
-      onWarning?.(config.warning);
+    const origWidth = canvas.width;
+    const origHeight = canvas.height;
+    const shouldResize =
+      Boolean(targetWidth && targetHeight) &&
+      (canvas.width !== Math.round(targetWidth!) || canvas.height !== Math.round(targetHeight!));
+    if (shouldResize) {
+      canvas.width = Math.max(16, Math.round(targetWidth!));
+      canvas.height = Math.max(16, Math.round(targetHeight!));
     }
+    try {
+      const width = canvas.width;
+      const height = canvas.height;
+      const requestedBitrate =
+        videoBitsPerSecond ?? (fps >= 60 || Math.max(width, height) >= 1920 ? 16_000_000 : 8_000_000);
+      const config = await selectSupportedEncoderConfig(width, height, fps, requestedBitrate);
+      if (config?.warning) {
+        console.warn(`[ClipRecorder] ${config.warning}`);
+        onWarning?.(config.warning);
+      }
 
-    const buildTelemetry = (frames: TelemetryFrame[], cues: SfxCue[]): ClipTelemetry => ({
-      version: '1.0',
-      biomeId: scenarioId,
-      biomeName: scenarioName,
-      cameraMode,
-      opticsMode,
-      fps,
-      totalFrames: frames.length,
-      durationSec: Number((frames.length / fps).toFixed(2)),
-      recordedAt: new Date().toISOString(),
-      sfx_cues: cues,
-      telemetry_025s: frames.filter((_, idx) => idx % 15 === 0),
-      frames,
-    });
+      const buildTelemetry = (frames: TelemetryFrame[], cues: SfxCue[]): ClipTelemetry => ({
+        version: '1.0',
+        biomeId: scenarioId,
+        biomeName: scenarioName,
+        cameraMode,
+        opticsMode,
+        fps,
+        totalFrames: frames.length,
+        durationSec: Number((frames.length / fps).toFixed(2)),
+        recordedAt: new Date().toISOString(),
+        sfx_cues: cues,
+        telemetry_025s: frames.filter((_, idx) => idx % 15 === 0),
+        frames,
+      });
 
-    if (!config) {
-      return fallbackMediaRecorderClip(
+      if (!config) {
+        return await fallbackMediaRecorderClip(
         canvas,
         scenarioId,
         scenarioName,
@@ -567,6 +581,12 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
           // ignore
         }
         throw err;
+      }
+    }
+    } finally {
+      if (shouldResize) {
+        canvas.width = origWidth;
+        canvas.height = origHeight;
       }
     }
   })();

@@ -5,6 +5,7 @@ export interface TacticalOverlayCallout {
   sub?: string;
   anchor: [number, number, number];
   color?: string;
+  locked?: boolean;
   showFromSec?: number;
   showToSec?: number;
 }
@@ -16,11 +17,29 @@ export interface TacticalOverlayRangeLine {
   color?: string;
 }
 
+export interface TacticalOverlayBlindSpotCone {
+  enabled: boolean;
+  startAngleRad?: number;
+  endAngleRad?: number;
+  radiusFrac?: number;
+  label?: string;
+}
+
+export interface TacticalOverlaySilhouette {
+  anchor: [number, number, number];
+  color?: string;
+  radiusPx?: number;
+  locked?: boolean;
+}
+
 export interface TacticalOverlaySpec {
   hookHeadline?: string;
   callouts?: TacticalOverlayCallout[];
   rangeLine?: TacticalOverlayRangeLine;
   radarInset?: boolean;
+  blindSpotCone?: TacticalOverlayBlindSpotCone;
+  silhouettes?: TacticalOverlaySilhouette[];
+  showLockedSilhouettes?: boolean;
 }
 
 const INK_HEX = '#0b1117';
@@ -119,6 +138,74 @@ export function renderTacticalOverlay(
 
   ctx.save();
   try {
+    // 0. Toggleable Radar Range Ring + Red BLIND SPOT Cone
+    if (spec.blindSpotCone?.enabled) {
+      const cone = spec.blindSpotCone;
+      const r = Math.min(width, height) * (cone.radiusFrac ?? 0.28);
+      const cx = width * 0.5;
+      const cy = height * 0.44;
+      const startA = cone.startAngleRad ?? -Math.PI * 0.28;
+      const endA = cone.endAngleRad ?? Math.PI * 0.14;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+      ctx.lineWidth = Math.max(1.2, 1.5 * s);
+      ctx.setLineDash([6 * s, 4 * s]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.92)';
+      ctx.lineWidth = Math.max(1.3, 1.8 * s);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, r, startA, endA);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      const midA = (startA + endA) * 0.5;
+      const lx = cx + Math.cos(midA) * (r * 0.62);
+      const ly = cy + Math.sin(midA) * (r * 0.62);
+      ctx.font = `800 ${Math.round(9.5 * s)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillStyle = '#fecaca';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(cone.label ?? 'BLIND SPOT', lx, ly);
+      ctx.restore();
+    }
+
+    // 0b. Toggleable Glowing Target Silhouette Highlights (wired to LOCK / explicit list)
+    const silTargets: TacticalOverlaySilhouette[] = [...(spec.silhouettes ?? [])];
+    if (spec.showLockedSilhouettes && Array.isArray(spec.callouts)) {
+      for (const c of spec.callouts) {
+        if (!c.locked) continue;
+        const fromT = c.showFromSec ?? 0;
+        const toT = c.showToSec ?? Number.POSITIVE_INFINITY;
+        if (t < fromT || t > toT) continue;
+        silTargets.push({ anchor: c.anchor, color: c.color ?? DEFAULT_RED, locked: true });
+      }
+    }
+    for (let i = 0; i < silTargets.length; i++) {
+      const sil = silTargets[i];
+      const pSil = projectWorldToScreen(sil.anchor, camera, width, height, _proj);
+      if (!pSil.visible) continue;
+      const sr = (sil.radiusPx ?? (sil.locked ? 24 : 20)) * s;
+      const strokeCol = sil.color ?? (sil.locked ? DEFAULT_RED : DEFAULT_CYAN);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(pSil.x, pSil.y, sr, 0, Math.PI * 2);
+      ctx.fillStyle = strokeCol === DEFAULT_RED ? 'rgba(239, 68, 68, 0.2)' : 'rgba(56, 189, 248, 0.2)';
+      ctx.fill();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = Math.max(1.5, 2.2 * s);
+      ctx.shadowColor = strokeCol;
+      ctx.shadowBlur = 12 * s;
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 1. Dashed 3D-to-2D Range Line Bracket
     if (spec.rangeLine) {
       const rl = spec.rangeLine;
@@ -347,6 +434,18 @@ export function renderTacticalOverlay(
         ctx.beginPath();
         ctx.arc(px, py, (2.2 + ping * 1.4) * s, 0, Math.PI * 2);
         ctx.fillStyle = bCol;
+        ctx.fill();
+      }
+      // Subtle blind-spot wedge inside the radar inset when enabled
+      if (spec.blindSpotCone?.enabled) {
+        const bStart = spec.blindSpotCone.startAngleRad ?? -Math.PI * 0.28;
+        const bEnd = spec.blindSpotCone.endAngleRad ?? Math.PI * 0.14;
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r - 1 * s, bStart, bEnd);
+        ctx.closePath();
+        ctx.fillStyle = DEFAULT_RED;
         ctx.fill();
       }
       ctx.restore();

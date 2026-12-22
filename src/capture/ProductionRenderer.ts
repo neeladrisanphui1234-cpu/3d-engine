@@ -534,6 +534,7 @@ export interface Mp4ExportOptions {
   shots: ShotCue[];
   themes: ProductionThemes;
   fps?: number;
+  videoBitsPerSecond?: number;
   sampleRate?: number;
   seed?: number;
   pacing?: PacingPresetId;
@@ -544,6 +545,12 @@ export interface Mp4ExportOptions {
   audioPreset?: AudioPresetId;
   era?: HistoricalEra;
   aspectRatio?: AspectRatioMode;
+  /** Optional override output width (e.g. 360 for 9:16 draft export). */
+  width?: number;
+  /** Optional override output height (e.g. 640 for 9:16 draft export). */
+  height?: number;
+  /** Skip heavy -14 LUFS audio normalization pass for faster draft exports. */
+  skipAudioMastering?: boolean;
   /** Optional output filename (with or without .mp4) used to auto-download `<export_name>_events.json`. */
   exportName?: string;
   signal?: AbortSignal;
@@ -2642,6 +2649,7 @@ async function selectMp4VideoConfig(
   height: number,
   fps: number,
   targetDurationSec = 55,
+  requestedBitrate = 16_000_000,
 ): Promise<SupportedVideoCfg> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     throw new Error('WebCodecs VideoEncoder is not supported in this browser.');
@@ -2655,9 +2663,20 @@ async function selectMp4VideoConfig(
     'avc1.42E01F',
   ];
   const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference', 'prefer-software'];
-  // Prefer 16 Mbps H.264/MP4 master bitrate, falling back cleanly if rejected by hardware
-  const bitratesToTry = [16_000_000, 12_000_000, 8_000_000, 5_750_000];
-  const targetCacheKey = `${width}x${height}@${fps}:16M:${Math.round(targetDurationSec)}`;
+  // Preserve requested bitrate first; avoid jumping up when caller requests 360p/480p draft bitrates
+  const bitratesToTry =
+    requestedBitrate < 5_750_000
+      ? Array.from(
+          new Set(
+            [requestedBitrate, 3_000_000, 2_000_000, 1_500_000, 1_000_000].filter(
+              (b) => b <= requestedBitrate,
+            ),
+          ),
+        )
+      : Array.from(
+          new Set([requestedBitrate, 16_000_000, 12_000_000, 8_000_000, 5_750_000]),
+        ).sort((a, b) => b - a);
+  const targetCacheKey = `${width}x${height}@${fps}:${requestedBitrate}:${Math.round(targetDurationSec)}`;
   const hit = cachedVideoCfgByKey.get(targetCacheKey);
   if (hit) return hit;
 
@@ -3144,6 +3163,7 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
     shots,
     themes,
     fps = 60,
+    videoBitsPerSecond = 16_000_000,
     sampleRate = 48_000,
     seed = 0x517cc1b7,
     pacing = 'standard',
@@ -3154,6 +3174,9 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
     audioPreset,
     era,
     aspectRatio,
+    width,
+    height,
+    skipAudioMastering = false,
     exportName,
     signal,
     onProgress,
@@ -3168,15 +3191,32 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
 
   const activeEra = era ?? voxStyle.era ?? 'MODERN';
   const activeAspect = aspectRatio ?? voxStyle.aspectRatio ?? '9:16';
-  const dims = getCanvasDimensions(activeAspect);
+  const fullDims = getCanvasDimensions(activeAspect);
+  const dims =
+    width && height
+      ? { width: Math.max(16, Math.round(width)), height: Math.max(16, Math.round(height)) }
+      : fullDims;
+  const needsDownscale = dims.width !== fullDims.width || dims.height !== fullDims.height;
 
   // Reset pooled offscreen surfaces & live sim cache so frame 0..N steps deterministically
   lastCachedPrevTransitionKey = '';
   clearPooledExportCanvases();
 
-  const exportCanvas = getExportCanvas(dims.width, dims.height);
+  const exportCanvas = getExportCanvas(fullDims.width, fullDims.height);
   if (!exportCanvas) {
     throw new Error('2D export canvas is unavailable.');
+  }
+  let scaledCanvas: HTMLCanvasElement | null = null;
+  let scaledCtx: CanvasRenderingContext2D | null = null;
+  if (needsDownscale && typeof document !== 'undefined') {
+    scaledCanvas = document.createElement('canvas');
+    scaledCanvas.width = dims.width;
+    scaledCanvas.height = dims.height;
+    scaledCtx = scaledCanvas.getContext('2d');
+    if (scaledCtx) {
+      scaledCtx.imageSmoothingEnabled = true;
+      scaledCtx.imageSmoothingQuality = 'medium';
+    }
   }
 
   // Precompute exact cumulative beat schedule once outside the 60fps loop
@@ -3197,7 +3237,7 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
   });
 
   const [videoCfg, audioCfg] = await Promise.all([
-    selectMp4VideoConfig(dims.width, dims.height, fps, exactDurationSec),
+    selectMp4VideoConfig(dims.width, dims.height, fps, exactDurationSec, videoBitsPerSecond),
     isSilentExport ? Promise.resolve(null) : selectMp4AudioConfig(sampleRate, 2),
   ]);
 
@@ -3278,12 +3318,14 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
     renderedAudio = await offlineCtx.startRendering();
     if (signal?.aborted) throw new Error('Export cancelled.');
 
-    // Normalize integrated loudness to -14 LUFS with smooth soft-knee ceiling <= -1.0 dBTP
-    normalizeBufferToTargetLufs(
-      renderedAudio,
-      TARGET_INTEGRATED_LUFS,
-      TRUE_PEAK_CEILING_DBTP,
-    );
+    // Normalize integrated loudness to -14 LUFS unless skipped for a fast draft export
+    if (!skipAudioMastering) {
+      normalizeBufferToTargetLufs(
+        renderedAudio,
+        TARGET_INTEGRATED_LUFS,
+        TRUE_PEAK_CEILING_DBTP,
+      );
+    }
 
     onProgress?.({
       phase: 'audio',
@@ -3300,7 +3342,7 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
       progress: 0.1,
       frame: 0,
       totalFrames,
-      message: 'Encoding 60fps silent MP4 (audio mux skipped)…',
+      message: `Encoding ${fps}fps silent MP4 (audio mux skipped)…`,
     });
   }
 
@@ -3445,7 +3487,23 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
 
       const timestamp = Math.round((frameIdx * 1_000_000) / fps);
       const nextTimestamp = Math.round(((frameIdx + 1) * 1_000_000) / fps);
-      const frame = new VideoFrame(exportCanvas.canvas, {
+      let outputSurface: HTMLCanvasElement = exportCanvas.canvas;
+      if (scaledCanvas && scaledCtx) {
+        scaledCtx.clearRect(0, 0, dims.width, dims.height);
+        scaledCtx.drawImage(
+          exportCanvas.canvas,
+          0,
+          0,
+          fullDims.width,
+          fullDims.height,
+          0,
+          0,
+          dims.width,
+          dims.height,
+        );
+        outputSurface = scaledCanvas;
+      }
+      const frame = new VideoFrame(outputSurface, {
         timestamp,
         duration: Math.max(1, nextTimestamp - timestamp),
       });
@@ -3463,7 +3521,7 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
           progress: 0.16 + ((frameIdx + 1) / totalFrames) * 0.8,
           frame: frameIdx + 1,
           totalFrames,
-          message: `Encoding 60fps MP4 frame ${frameIdx + 1}/${totalFrames}…`,
+          message: `Encoding ${fps}fps MP4 frame ${frameIdx + 1}/${totalFrames}…`,
         });
         await yielder.yieldNow();
       }
@@ -3520,6 +3578,12 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
   } finally {
     dioramaExportActive = false;
     yielder.dispose();
+    if (scaledCanvas) {
+      scaledCanvas.width = 0;
+      scaledCanvas.height = 0;
+      scaledCanvas = null;
+      scaledCtx = null;
+    }
     clearPooledExportCanvases();
     disposeDioramaExportRuntime();
     try {
