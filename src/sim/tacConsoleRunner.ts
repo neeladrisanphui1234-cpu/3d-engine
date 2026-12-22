@@ -19,6 +19,12 @@ import {
   getSoftSmokeSpriteTexture,
   updateLingeringImpactFx,
 } from './dioramaDestructionAndFX';
+import {
+  ORBITAL_EARTH_ATMOSPHERE,
+  createOrbitalEarthBackdrop,
+  createOrbitalEarthTerrain,
+  createOrbitalStarfieldPoints,
+} from './dioramaSpaceAssets';
 import { applyUniversalFlagDecals, updateFlagDecals } from './dioramaFlagDecals';
 import {
   type LightingMoodId,
@@ -2152,6 +2158,9 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
   }
 
   // Scatter rocks & Jersey barriers only on appropriate terrains (skip ocean, runway_tarmac, orbital_earth)
+  const scatterGroup = new THREE.Group();
+  scatterGroup.userData.excludeFromBounds = true;
+  group.add(scatterGroup);
   const allowRocks =
     timeline.terrain === 'desert_dunes' ||
     timeline.terrain === 'muddy_plains' ||
@@ -2226,8 +2235,68 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         prop.position.set(px, gY + 0.25 * sc, pz);
         prop.rotation.set(i * 0.21, i * 1.37, i * 0.14);
       }
-      group.add(prop);
+      scatterGroup.add(prop);
     }
+  }
+
+  // Temporary low-orbit Earth limb + starfield stage + detaching tungsten rod for ORBITAL_STRIKE cues
+  let orbitalStrikeStage: THREE.Group | null = null;
+  let orbitalBackdrop: ReturnType<typeof createOrbitalEarthBackdrop> | null = null;
+  let orbitalEarthLimb: ReturnType<typeof createOrbitalEarthTerrain> | null = null;
+  let orbitalExtraStars: THREE.Points | null = null;
+  let orbitalDetachedRod: THREE.Group | null = null;
+  let orbitalRestoreNeeded = false;
+  if (timeline.orbitalStrikes && timeline.orbitalStrikes.length > 0) {
+    orbitalStrikeStage = new THREE.Group();
+    orbitalStrikeStage.visible = false;
+    orbitalStrikeStage.userData.excludeFromBounds = true;
+
+    orbitalBackdrop = createOrbitalEarthBackdrop();
+    orbitalBackdrop.group.userData.excludeFromBounds = true;
+    orbitalStrikeStage.add(orbitalBackdrop.group);
+
+    orbitalEarthLimb = createOrbitalEarthTerrain();
+    orbitalEarthLimb.group.position.set(0, -14, -46);
+    orbitalEarthLimb.group.userData.excludeFromBounds = true;
+    orbitalStrikeStage.add(orbitalEarthLimb.group);
+
+    orbitalExtraStars = createOrbitalStarfieldPoints(420, 95, 165, 9211);
+    orbitalExtraStars.userData.excludeFromBounds = true;
+    orbitalStrikeStage.add(orbitalExtraStars);
+
+    orbitalDetachedRod = new THREE.Group();
+    orbitalDetachedRod.userData.excludeFromBounds = true;
+    orbitalDetachedRod.visible = false;
+    // Rotate +X rod geometry so nose points cleanly downward (-Y) toward Earth's limb
+    const oRodBody = new THREE.Mesh(rodBodyGeo, tungstenMat);
+    const oRodNose = new THREE.Mesh(rodNoseGeo, tungstenMat);
+    oRodNose.position.x = 2.75;
+    const oRodFinV = new THREE.Mesh(rodFinGeo, steelMat);
+    oRodFinV.position.x = -1.78;
+    const oRodFinH = new THREE.Mesh(rodFinGeo, steelMat);
+    oRodFinH.position.x = -1.78;
+    oRodFinH.rotation.x = Math.PI / 2;
+    const oGlintMat = new THREE.SpriteMaterial({
+      map: getSoftSmokeSpriteTexture(),
+      color: 0xffe4a8,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    disposables.push(oGlintMat);
+    const oGlint = new THREE.Sprite(oGlintMat);
+    oGlint.position.x = -2.25;
+    oGlint.scale.set(1.85, 1.85, 1);
+    const oRodInner = new THREE.Group();
+    oRodInner.rotation.z = -Math.PI / 2;
+    oRodInner.scale.setScalar(0.72);
+    oRodInner.add(oRodBody, oRodNose, oRodFinV, oRodFinH, oGlint);
+    orbitalDetachedRod.add(oRodInner);
+    orbitalStrikeStage.add(orbitalDetachedRod);
+
+    group.add(orbitalStrikeStage);
   }
 
   // Reusable SPLASH vertical water plumes + expanding surface ring
@@ -2442,6 +2511,8 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     const frame = evaluateTacAtTime(timeline, t, aspect, measuredBounds);
 
     // 1) Mood lighting + seamless horizon fog + sky dome + procedural terrain ground
+    const orbStrike = frame.activeOrbitalStrike;
+    const inOrbitalPhase = Boolean(orbStrike && orbStrike.phase === 'orbit' && orbitalStrikeStage);
     const activeMoodId = moodOverride ?? frame.mood;
     const mood = resolveLightingMood(activeMoodId);
     const texKind = groundTextureKindForTerrain(frame.terrain);
@@ -2468,11 +2539,66 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         ? dimHex(mood.skyHorizonHex, skyScale)
         : mood.skyHorizonHex;
 
+    if (inOrbitalPhase && orbStrike && orbitalStrikeStage) {
+      const satUnit = frame.units[orbStrike.satId];
+      const satPos = satUnit ? satUnit.pos : { x: 0, y: 210, z: 0 };
+      orbitalStrikeStage.visible = true;
+      orbitalStrikeStage.position.set(satPos.x, satPos.y, satPos.z);
+      orbitalBackdrop?.update(frame.t);
+      orbitalEarthLimb?.update(frame.t);
+      if (orbitalExtraStars) {
+        orbitalExtraStars.rotation.y = frame.t * 0.005;
+      }
+      if (orbitalDetachedRod) {
+        orbitalDetachedRod.visible = orbStrike.rodDetached;
+        if (orbStrike.rodDetached) {
+          orbitalDetachedRod.position.set(0, -1.6 - orbStrike.rodLocalOffsetY, 0);
+        }
+      }
+      scene.background = new THREE.Color(ORBITAL_EARTH_ATMOSPHERE.skyTopHex);
+      lighting.skyDome.updateColors(
+        ORBITAL_EARTH_ATMOSPHERE.skyTopHex,
+        ORBITAL_EARTH_ATMOSPHERE.skyMidHex,
+        ORBITAL_EARTH_ATMOSPHERE.skyHorizonHex,
+      );
+      lighting.hemi.color.setHex(ORBITAL_EARTH_ATMOSPHERE.hemiSkyHex);
+      lighting.hemi.groundColor.setHex(ORBITAL_EARTH_ATMOSPHERE.hemiGroundHex);
+      baseHemiIntensity = 0.95;
+      lighting.sun.color.setHex(ORBITAL_EARTH_ATMOSPHERE.keyHex);
+      baseSunIntensity = ORBITAL_EARTH_ATMOSPHERE.keyIntensity;
+      lighting.sun.position.set(satPos.x + 28, satPos.y + 24, satPos.z + 32);
+      lighting.rim.color.setHex(0x5bc0ff);
+      lighting.rim.intensity = 1.85;
+      lighting.rim.position.set(satPos.x - 18, satPos.y - 12, satPos.z - 22);
+      if (scene.fog instanceof THREE.Fog) {
+        scene.fog.color.setHex(ORBITAL_EARTH_ATMOSPHERE.fogHex);
+        scene.fog.near = 260;
+        scene.fog.far = 900;
+      } else {
+        scene.fog = new THREE.Fog(ORBITAL_EARTH_ATMOSPHERE.fogHex, 260, 900);
+      }
+      lighting.ground.visible = false;
+      scatterGroup.visible = false;
+      if (orbitalGroundDisc) orbitalGroundDisc.visible = false;
+      orbitalRestoreNeeded = true;
+    } else if (orbitalRestoreNeeded) {
+      if (orbitalStrikeStage) orbitalStrikeStage.visible = false;
+      if (orbitalDetachedRod) orbitalDetachedRod.visible = false;
+      scatterGroup.visible = true;
+      lighting.ground.visible = frame.terrain !== 'orbital_earth';
+      lastMood = null;
+      lastTerrain = null;
+      lastFlir = null;
+      lastBlueprint = null;
+      orbitalRestoreNeeded = false;
+    }
+
     if (
-      lastMood !== activeMoodId ||
-      lastTerrain !== frame.terrain ||
-      lastFlir !== isFlir ||
-      lastBlueprint !== blueprintMode
+      !inOrbitalPhase &&
+      (lastMood !== activeMoodId ||
+        lastTerrain !== frame.terrain ||
+        lastFlir !== isFlir ||
+        lastBlueprint !== blueprintMode)
     ) {
       const gMat = lighting.ground.material as THREE.MeshStandardMaterial;
       if (blueprintMode) {
@@ -2570,7 +2696,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     );
 
     // Tightly fit 2048x2048 directional shadow frustum around active camera target so units stay grounded
-    if (lighting.sun.castShadow) {
+    if (lighting.sun.castShadow && !inOrbitalPhase) {
       const shExtent = Math.max(18, Math.min(72, camDistToTarget * 1.15 + 14));
       const keyDir = mood.keyPos;
       lighting.sun.position.set(
@@ -2598,32 +2724,34 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     }
 
     // Keep linear fog scaled cleanly across the expanded ±400m arena so jets & SAM duels read clearly
-    const fogNear = Math.max(85, camDistToTarget * 1.45);
-    const fogFar = Math.max(460, camDistToTarget + 320);
-    if (scene.fog instanceof THREE.Fog) {
-      scene.fog.color.setHex(horizonHex);
-      scene.fog.near = fogNear;
-      scene.fog.far = fogFar;
-    } else {
-      scene.fog = new THREE.Fog(horizonHex, fogNear, fogFar);
-    }
-
-    // Keep orbital_earth ground hidden in high orbit, smoothly fading in a local ground disc when framing ground units
-    if (frame.terrain === 'orbital_earth') {
-      const framingGround = frame.camera.target.y <= 1.5 || frame.unitList.some(
-        (u) => u.visible && u.pos.y <= 1.2 && frame.camera.targetLabel.includes(u.id),
-      );
-      lighting.ground.visible = false;
-      if (orbitalGroundDisc && orbitalGroundMat) {
-        const blend = framingGround
-          ? Math.max(0.15, Math.min(1, 1 - Math.max(0, frame.camera.target.y - 0.5) / 4.5))
-          : 0;
-        orbitalGroundDisc.visible = blend > 0.01;
-        orbitalGroundMat.opacity = blend * 0.94;
-        orbitalGroundDisc.position.set(frame.camera.target.x, -0.02, frame.camera.target.z);
+    if (!inOrbitalPhase) {
+      const fogNear = Math.max(85, camDistToTarget * 1.45);
+      const fogFar = Math.max(460, camDistToTarget + 320);
+      if (scene.fog instanceof THREE.Fog) {
+        scene.fog.color.setHex(horizonHex);
+        scene.fog.near = fogNear;
+        scene.fog.far = fogFar;
+      } else {
+        scene.fog = new THREE.Fog(horizonHex, fogNear, fogFar);
       }
-    } else {
-      lighting.ground.visible = true;
+
+      // Keep orbital_earth ground hidden in high orbit, smoothly fading in a local ground disc when framing ground units
+      if (frame.terrain === 'orbital_earth') {
+        const framingGround = frame.camera.target.y <= 1.5 || frame.unitList.some(
+          (u) => u.visible && u.pos.y <= 1.2 && frame.camera.targetLabel.includes(u.id),
+        );
+        lighting.ground.visible = false;
+        if (orbitalGroundDisc && orbitalGroundMat) {
+          const blend = framingGround
+            ? Math.max(0.15, Math.min(1, 1 - Math.max(0, frame.camera.target.y - 0.5) / 4.5))
+            : 0;
+          orbitalGroundDisc.visible = blend > 0.01;
+          orbitalGroundMat.opacity = blend * 0.94;
+          orbitalGroundDisc.position.set(frame.camera.target.x, -0.02, frame.camera.target.z);
+        }
+      } else {
+        lighting.ground.visible = true;
+      }
     }
 
     // Track orbital satellites whose detachable kinetic rod has already been released at time t
@@ -2670,10 +2798,11 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         !u.alive &&
         u.isAirCrash &&
         (u.crashGrounded || wreckStates.get(u.id)?.wreckState === 'settled');
+      const suppressForOrbit = inOrbitalPhase && orbStrike != null && u.id !== orbStrike.satId;
       const suppressWreck = hideCrashedAirWreck && isSettledAirWreck;
-      vis.root.visible = u.visible && !suppressWreck;
-      vis.ring.visible = u.visible && vis.showRingBase && !suppressWreck;
-      if (!u.visible || suppressWreck) continue;
+      vis.root.visible = u.visible && !suppressWreck && !suppressForOrbit;
+      vis.ring.visible = u.visible && vis.showRingBase && !suppressWreck && !inOrbitalPhase;
+      if (!u.visible || suppressWreck || suppressForOrbit) continue;
 
       const hRig = vis.fallbackGroup.userData.stylizedHumanRig as StylizedHumanRig | undefined;
       if (hRig && u.alive) {
@@ -2748,9 +2877,10 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         }
       }
 
-      // Hide detachable orbital kinetic rod once fired (fully reversible on scrub-back)
+      // Hide detachable orbital kinetic rod once fired or detached in orbit (fully reversible on scrub-back)
       if (vis.detachableRodNodes.length > 0) {
-        const showRod = !firedKineticRodAttackers.has(u.id);
+        const detachedInOrbit = Boolean(orbStrike && orbStrike.satId === u.id && orbStrike.rodDetached);
+        const showRod = !firedKineticRodAttackers.has(u.id) && !detachedInOrbit;
         for (let r = 0; r < vis.detachableRodNodes.length; r++) {
           vis.detachableRodNodes[r].visible = showRod;
         }
@@ -3495,7 +3625,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           p.launchPos.y - p.pos.y,
           p.launchPos.z - p.pos.z,
         );
-        const streakLen = Math.min(130, Math.max(26, fallSpan + 8));
+        const streakLen = Math.min(185, Math.max(26, fallSpan + 10));
         slot.rodStreakOuter.scale.set(streakLen, (1.05 + pulse * 0.22) * heatRamp, (1.05 + pulse * 0.22) * heatRamp);
         slot.rodStreakCore.scale.set(streakLen * 0.98, 0.95 + pulse * 0.18, 0.95 + pulse * 0.18);
         for (let k = 1; k <= TRAIL_SAMPLES_PER_PROJ; k++) {
@@ -3924,7 +4054,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     for (let i = 0; i < scorchPool.length; i++) {
       const decal = scorchPool[i];
       const sc = frame.scorchMarks[i];
-      if (!sc) {
+      if (!sc || inOrbitalPhase) {
         decal.visible = false;
         continue;
       }
@@ -3938,7 +4068,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     for (let i = 0; i < dustPool.length; i++) {
       const spr = dustPool[i];
       const dp = frame.dustPuffs[i];
-      if (!dp) {
+      if (!dp || inOrbitalPhase) {
         spr.visible = false;
         continue;
       }
@@ -3986,10 +4116,10 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       contrailPool[i].visible = false;
     }
 
-    // 6) Lingering impact fireball + shockwave + rising smoke columns (faded/cleared on SIGNAL_LOST / PACK_UP)
+    // 6) Lingering impact fireball + shockwave + rising smoke columns (faded/cleared on SIGNAL_LOST / PACK_UP / orbit phase)
     for (const { rig, t: evT } of impactRigs.values()) {
       updateLingeringImpactFx(rig, frame.t, evT);
-      if (smokeClearScale <= 0.02) {
+      if (inOrbitalPhase || smokeClearScale <= 0.02) {
         rig.group.visible = false;
         rig.flashLight.intensity = 0;
       } else if (smokeClearScale < 0.999) {
@@ -4026,6 +4156,12 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       rig.dispose();
     }
     impactRigs.clear();
+    orbitalBackdrop?.dispose();
+    orbitalEarthLimb?.dispose();
+    if (orbitalExtraStars) {
+      orbitalExtraStars.geometry.dispose();
+      (orbitalExtraStars.material as THREE.Material).dispose();
+    }
     for (const d of disposables) {
       d.dispose();
     }

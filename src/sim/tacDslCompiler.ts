@@ -40,7 +40,8 @@ export type TacOrderKind =
   | 'PACK_UP'
   | 'ASSEMBLE'
   | 'EXPLODE_VIEW'
-  | 'THROW';
+  | 'THROW'
+  | 'ORBITAL_STRIKE';
 
 export type TacCameraPreset =
   | 'WIDE_LOW'
@@ -226,6 +227,37 @@ export interface TacThrowCue {
   height?: number;
 }
 
+export interface TacOrbitalStrikeCue {
+  id: string;
+  seq: number;
+  line: number;
+  t: number;
+  satId: string;
+  targetId: string | null;
+  targetPos: Vec3 | null;
+  orbitDur: number;
+  fallDur: number;
+  blastScale: number;
+}
+
+export interface EvaluatedTacOrbitalStrike {
+  id: string;
+  satId: string;
+  targetId: string | null;
+  targetPos: Vec3;
+  phase: 'orbit' | 'reentry' | 'impact';
+  orbitDur: number;
+  fallDur: number;
+  blastScale: number;
+  age: number;
+  orbitProgress: number;
+  fallProgress: number;
+  rodDetached: boolean;
+  rodLocalOffsetY: number;
+  tReentryStart: number;
+  tImpact: number;
+}
+
 export interface EvaluatedTacSignalLost {
   id: string;
   age: number;
@@ -337,6 +369,7 @@ export interface CompiledTacTimeline {
   hudStats: TacHudStatCue[];
   signalLosts: TacSignalLostCue[];
   throws: TacThrowCue[];
+  orbitalStrikes: TacOrbitalStrikeCue[];
   derivedImpacts: TacDerivedImpact[];
   damageEvents: TacDamageEvent[];
   unitDestructions: Record<string, TacUnitDestructionMeta>;
@@ -769,6 +802,7 @@ export interface EvaluatedTacFrame {
   activeMatchCut: EvaluatedTacMatchCut | null;
   activeHudStat: EvaluatedTacHudStat | null;
   activeSignalLost: EvaluatedTacSignalLost | null;
+  activeOrbitalStrike: EvaluatedTacOrbitalStrike | null;
   timeScale: number;
   activeCallouts: EvaluatedTacCallout[];
   activeLocks: EvaluatedTacLockOn[];
@@ -1853,6 +1887,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
   const hudStats: TacHudStatCue[] = [];
   const signalLosts: TacSignalLostCue[] = [];
   const throws: TacThrowCue[] = [];
+  const orbitalStrikes: TacOrbitalStrikeCue[] = [];
 
   const lines = source.split(/\r?\n/);
   let seqCounter = 0;
@@ -2453,6 +2488,81 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           dur,
           count,
           height,
+        });
+        continue;
+      }
+
+      // 3a-v-b3) @<t> ORBITAL_STRIKE <satUnitId> -> <targetUnitId_or_xyz> | orbitDur=1.6 | fallDur=1.5 | blastScale=2.2
+      if (actorOrCam.toUpperCase() === 'ORBITAL_STRIKE') {
+        const rawTail = headTokens.slice(2).join(' ').trim();
+        const arrowIdx = rawTail.indexOf('->');
+        if (arrowIdx === -1) {
+          warnings.push({
+            line: lineNo,
+            severity: 'warning',
+            message: 'ORBITAL_STRIKE expects "<satUnitId> -> <targetUnitId_or_xyz>"',
+            raw,
+          });
+          continue;
+        }
+        const satId = rawTail.slice(0, arrowIdx).trim();
+        const targetRaw = rawTail.slice(arrowIdx + 2).trim();
+        if (!satId || !spawnMap[satId]) {
+          warnings.push({
+            line: lineNo,
+            severity: 'warning',
+            message: `ORBITAL_STRIKE references unknown satellite "${satId}"`,
+            raw,
+          });
+          continue;
+        }
+        let targetId: string | null = null;
+        let targetPos: Vec3 | null = null;
+        if (targetRaw && spawnMap[targetRaw]) {
+          targetId = targetRaw;
+        } else {
+          const parsedVec = parseVec3Token(targetRaw);
+          if (parsedVec) {
+            targetPos = parsedVec;
+          } else {
+            warnings.push({
+              line: lineNo,
+              severity: 'warning',
+              message: `ORBITAL_STRIKE target "${targetRaw}" must be a spawned unit ID or x,y,z`,
+              raw,
+            });
+            continue;
+          }
+        }
+        let orbitDur = 1.6;
+        let fallDur = 1.5;
+        let blastScale = 2.2;
+        for (const seg of parts.slice(1)) {
+          const eq = seg.indexOf('=');
+          if (eq === -1) continue;
+          const k = seg.slice(0, eq).trim().toLowerCase();
+          const v = seg.slice(eq + 1).trim();
+          const parsed = Number(v.replace(/[sm]$/i, ''));
+          if (!Number.isFinite(parsed)) continue;
+          if (k === 'orbitdur' || k === 'orbit') {
+            if (parsed > 0) orbitDur = Math.max(0.4, Math.min(12, parsed));
+          } else if (k === 'falldur' || k === 'fall' || k === 'dropdur') {
+            if (parsed > 0) fallDur = Math.max(0.35, Math.min(10, parsed));
+          } else if (k === 'blastscale' || k === 'blast' || k === 'scale') {
+            if (parsed > 0) blastScale = Math.max(0.5, Math.min(6, parsed));
+          }
+        }
+        orbitalStrikes.push({
+          id: `os_${seqCounter}`,
+          seq: seqCounter++,
+          line: lineNo,
+          t: tVal,
+          satId,
+          targetId,
+          targetPos,
+          orbitDur,
+          fallDur,
+          blastScale,
         });
         continue;
       }
@@ -3132,6 +3242,53 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
     }
   }
 
+  // Derive kinetic-rod re-entry & ground-impact events for ORBITAL_STRIKE cues
+  for (const cue of orbitalStrikes) {
+    const tReentryStart = cue.t + cue.orbitDur;
+    const tImpact = cue.t + cue.orbitDur + cue.fallDur;
+    const rawTgt = cue.targetId ? getPosAt(cue.targetId, tImpact) : cue.targetPos!;
+    const gY = sampleGroundHeight(terrain, rawTgt.x, rawTgt.z);
+    const impactPos: Vec3 = { x: rawTgt.x, y: gY + 0.15, z: rawTgt.z };
+    const launchAlt = Math.max(155, gY + 155);
+    const launchPos: Vec3 = { x: rawTgt.x, y: launchAlt, z: rawTgt.z };
+    const distance = Math.max(1, launchAlt - impactPos.y);
+    const speed = distance / Math.max(0.1, cue.fallDur);
+
+    const derived: TacDerivedImpact = {
+      id: `imp_${derivedImpacts.length + 1}`,
+      fireOrderId: cue.id,
+      attackerId: cue.satId,
+      targetId: cue.targetId ?? '__ground_strike__',
+      tFire: tReentryStart,
+      tImpact,
+      distance,
+      speed,
+      damage: cue.targetId ? 150 : 0,
+      weapon: 'kinetic_rod',
+      weaponKind: 'kinetic_rod',
+      coldLaunch: false,
+      launchPos,
+      impactPos,
+      arcHeight: 0,
+      recoil: 0,
+    };
+    derivedImpacts.push(derived);
+
+    damageEvents.push({
+      id: `dmg_${derived.id}`,
+      t: tImpact,
+      actorId: cue.targetId ?? '__ground_strike__',
+      attackerId: cue.satId,
+      damage: cue.targetId ? 150 : 0,
+      kind: 'impact',
+      pos: impactPos,
+      hitDir: { x: 0, y: -1, z: 0 },
+      scale: cue.blastScale,
+      durationSec: 5.5,
+      fx: 'KINETIC_ROD_IMPACT',
+    });
+  }
+
   damageEvents.sort((a, b) => a.t - b.t);
 
   // Precompute deterministic destruction metadata & secondary ground crash impacts for airborne kills
@@ -3375,6 +3532,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
   hudStats.sort((a, b) => a.t - b.t || a.seq - b.seq);
   signalLosts.sort((a, b) => a.t - b.t || a.seq - b.seq);
   throws.sort((a, b) => a.t - b.t || a.seq - b.seq);
+  orbitalStrikes.sort((a, b) => a.t - b.t || a.seq - b.seq);
 
   return {
     sceneId,
@@ -3395,6 +3553,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
     hudStats,
     signalLosts,
     throws,
+    orbitalStrikes,
     derivedImpacts,
     damageEvents,
     unitDestructions,
@@ -3459,6 +3618,47 @@ export function evaluateTacAtTime(
 
   // Evaluate kinematic simulation at simT; keep cameras/filters/overlays anchored to scriptT
   const t = simT;
+
+  // Detect active ORBITAL_STRIKE cue (orbit -> reentry -> impact aftermath) deterministically
+  let activeOrbitalCue: TacOrbitalStrikeCue | null = null;
+  let activeOrbitalPhase: 'orbit' | 'reentry' | 'impact' = 'orbit';
+  let activeOrbitalAge = 0;
+  let activeOrbitalOrbitProgress = 0;
+  let activeOrbitalFallProgress = 0;
+  let activeOrbitalRodDetached = false;
+  let activeOrbitalRodOffsetY = 0;
+  if (timeline.orbitalStrikes && timeline.orbitalStrikes.length > 0) {
+    for (let i = 0; i < timeline.orbitalStrikes.length; i++) {
+      const cue = timeline.orbitalStrikes[i];
+      const totalWindow = cue.orbitDur + cue.fallDur + 1.8;
+      if (scriptT >= cue.t && scriptT <= cue.t + totalWindow) {
+        activeOrbitalCue = cue;
+        activeOrbitalAge = scriptT - cue.t;
+        if (activeOrbitalAge < cue.orbitDur) {
+          activeOrbitalPhase = 'orbit';
+          activeOrbitalOrbitProgress = Math.max(0, Math.min(1, activeOrbitalAge / Math.max(1e-4, cue.orbitDur)));
+          activeOrbitalRodDetached = activeOrbitalOrbitProgress >= 0.45;
+          if (activeOrbitalRodDetached) {
+            const relU = (activeOrbitalOrbitProgress - 0.45) / 0.55;
+            activeOrbitalRodOffsetY = 0.65 + relU * relU * 38.0;
+          }
+        } else if (activeOrbitalAge < cue.orbitDur + cue.fallDur) {
+          activeOrbitalPhase = 'reentry';
+          activeOrbitalOrbitProgress = 1;
+          activeOrbitalFallProgress = Math.max(
+            0,
+            Math.min(1, (activeOrbitalAge - cue.orbitDur) / Math.max(1e-4, cue.fallDur)),
+          );
+          activeOrbitalRodDetached = true;
+        } else {
+          activeOrbitalPhase = 'impact';
+          activeOrbitalOrbitProgress = 1;
+          activeOrbitalFallProgress = 1;
+          activeOrbitalRodDetached = true;
+        }
+      }
+    }
+  }
 
   // Pre-build per-unit kinematics segments cleanly
   const segsByUnit = new Map<string, PosSegment[]>();
@@ -3999,8 +4199,24 @@ export function evaluateTacAtTime(
       }
     }
 
+    const isOrbitalSatInOrbit =
+      activeOrbitalCue !== null &&
+      activeOrbitalPhase === 'orbit' &&
+      sp.id === activeOrbitalCue.satId;
+
+    // Keep the satellite anchored high in low orbit during ORBITAL_STRIKE orbit phase (never drop it to ground)
+    if (isOrbitalSatInOrbit) {
+      finalPos = {
+        x: sp.pos.x,
+        y: Math.max(210, sp.pos.y),
+        z: sp.pos.z,
+      };
+      pitchRad = 0;
+      rollRad = Math.sin(activeOrbitalOrbitProgress * Math.PI) * 0.04;
+    }
+
     // Clamp non-orbital units inside expanded ±400m ground / ±150m sky ceiling bounds
-    if (timeline.terrain !== 'orbital_earth') {
+    if (timeline.terrain !== 'orbital_earth' && !isOrbitalSatInOrbit) {
       finalPos = {
         x: Math.max(-TAC_ARENA_HALF_M, Math.min(TAC_ARENA_HALF_M, finalPos.x)),
         y: Math.min(TAC_SKY_CEILING_M, finalPos.y),
@@ -4507,7 +4723,12 @@ export function evaluateTacAtTime(
   };
   for (const ev of timeline.damageEvents) {
     if (ev.fx?.toUpperCase() === 'SPLASH') continue;
-    const isHeavy = ev.kind === 'explode' || ev.fx === 'EXPLODE' || ev.fx === 'CRASH_IMPACT' || ev.damage >= 60;
+    const isHeavy =
+      ev.kind === 'explode' ||
+      ev.fx === 'EXPLODE' ||
+      ev.fx === 'CRASH_IMPACT' ||
+      ev.fx === 'KINETIC_ROD_IMPACT' ||
+      ev.damage >= 60;
     if (!isHeavy) continue;
     const age = t - ev.t;
     if (age < 0 || age > 9.0) continue;
@@ -4621,23 +4842,24 @@ export function evaluateTacAtTime(
     if (age >= 0 && age <= ejectaDur) {
       const gY = sampleGroundHeight(timeline.terrain, ev.pos.x, ev.pos.z);
       const frac = age / ejectaDur;
+      const blastMult = Math.max(0.75, ev.scale / 2.2);
       const easeOut = 1 - Math.pow(1 - frac, 2.4);
       const ringCount = 14;
       for (let k = 0; k < ringCount; k++) {
         const ang = (k / ringCount) * Math.PI * 2;
         const ringMix = k % 2 === 0 ? 1.0 : 0.62;
-        const rad = (1.6 + easeOut * 14.5) * ringMix;
-        const isHot = age <= 0.24 && k % 2 === 0;
+        const rad = (1.6 + easeOut * 14.5 * blastMult) * ringMix;
+        const isHot = age <= 0.28 && k % 2 === 0;
         dustPuffs.push({
           id: `rodejecta_${ev.id}_${k}`,
           pos: {
             x: ev.pos.x + Math.cos(ang) * rad,
-            y: gY + 0.65 + easeOut * (k % 2 === 0 ? 5.2 : 8.4),
+            y: gY + 0.65 + easeOut * (k % 2 === 0 ? 5.8 : 9.4) * blastMult,
             z: ev.pos.z + Math.sin(ang) * rad,
           },
           age,
-          size: (2.6 + easeOut * 5.2) * (k % 2 === 0 ? 1.0 : 0.82),
-          opacity: Math.max(0, Math.pow(1 - frac, 0.85) * (isHot ? 0.96 : 0.84)),
+          size: (2.8 + easeOut * 5.6) * blastMult * (k % 2 === 0 ? 1.0 : 0.82),
+          opacity: Math.max(0, Math.pow(1 - frac, 0.85) * (isHot ? 0.98 : 0.88)),
           colorHex: isHot ? 0xffe8a3 : dustColorHex,
         });
       }
@@ -6209,6 +6431,139 @@ export function evaluateTacAtTime(
     finalCamPos.y = Math.max(blendGround + 1.8, finalCamPos.y);
   }
 
+  // Resolve activeOrbitalStrike payload & apply deterministic hard-cut camera overrides for orbit/reentry/impact
+  let activeOrbitalStrike: EvaluatedTacOrbitalStrike | null = null;
+  let finalPreset = activePose.preset;
+  let finalTargetLabel = activePose.targetLabel;
+  let finalFlashAlpha = activePose.flashAlpha;
+  let finalShake = activePose.shake;
+  if (activeOrbitalCue) {
+    const tgtUnit = activeOrbitalCue.targetId ? units[activeOrbitalCue.targetId] : undefined;
+    const rawTarget = tgtUnit
+      ? tgtUnit.pos
+      : activeOrbitalCue.targetPos ?? { x: 0, y: 0, z: 0 };
+    const tgtGroundY = sampleGroundHeight(timeline.terrain, rawTarget.x, rawTarget.z);
+    const resolvedTargetPos: Vec3 = {
+      x: rawTarget.x,
+      y: tgtGroundY,
+      z: rawTarget.z,
+    };
+    const tReentryStart = activeOrbitalCue.t + activeOrbitalCue.orbitDur;
+    const tImpact = tReentryStart + activeOrbitalCue.fallDur;
+
+    activeOrbitalStrike = {
+      id: activeOrbitalCue.id,
+      satId: activeOrbitalCue.satId,
+      targetId: activeOrbitalCue.targetId,
+      targetPos: resolvedTargetPos,
+      phase: activeOrbitalPhase,
+      orbitDur: activeOrbitalCue.orbitDur,
+      fallDur: activeOrbitalCue.fallDur,
+      blastScale: activeOrbitalCue.blastScale,
+      age: activeOrbitalAge,
+      orbitProgress: activeOrbitalOrbitProgress,
+      fallProgress: activeOrbitalFallProgress,
+      rodDetached: activeOrbitalRodDetached,
+      rodLocalOffsetY: activeOrbitalRodOffsetY,
+      tReentryStart,
+      tImpact,
+    };
+
+    const aspectVal = Math.max(0.35, Math.min(3.5, Number.isFinite(aspect) ? aspect : 9 / 16));
+    if (!activeSignalLost && activeOrbitalPhase === 'orbit') {
+      const satUnit = units[activeOrbitalCue.satId];
+      const satPos: Vec3 = satUnit
+        ? satUnit.pos
+        : { x: 0, y: 210, z: 0 };
+      const liveB = liveUnitBounds?.[activeOrbitalCue.satId];
+      const satRadius = Math.max(
+        2.2,
+        liveB ? liveB.radius : satUnit?.boundingRadius ?? 4.2,
+      );
+      const orbitFov = 40;
+      const tanHalfV = Math.tan(((orbitFov * Math.PI) / 180) * 0.5);
+      const tanHalfH = tanHalfV * aspectVal;
+      const framedDist = Math.max(
+        satRadius * 2.15,
+        Math.max((satRadius * 1.45) / tanHalfV, (satRadius * 1.45) / tanHalfH),
+      );
+      const az = -0.34 + activeOrbitalOrbitProgress * 0.52;
+      const detPull = activeOrbitalRodDetached
+        ? Math.min(1, (activeOrbitalOrbitProgress - 0.45) / 0.55)
+        : 0;
+      finalCamPos = {
+        x: satPos.x + Math.sin(az) * framedDist,
+        y: satPos.y + satRadius * 0.46 - detPull * 0.55,
+        z: satPos.z + Math.cos(az) * framedDist,
+      };
+      finalCamTarget = {
+        x: satPos.x,
+        y: satPos.y - satRadius * 0.28 - detPull * Math.min(8.5, activeOrbitalRodOffsetY * 0.28),
+        z: satPos.z - satRadius * 0.35,
+      };
+      finalCamFov = orbitFov;
+      finalTargetLabel = activeOrbitalCue.satId;
+      finalFlashAlpha = 0;
+      finalShake = { x: 0, y: 0, z: 0 };
+    } else if (!activeSignalLost && activeOrbitalPhase === 'reentry') {
+      // Hard-cut cleanly back to ground terrain and track the plunging tungsten rod + plasma trail
+      const rodImp = timeline.derivedImpacts.find(
+        (imp) => imp.fireOrderId === activeOrbitalCue!.id,
+      );
+      const launchPos = rodImp
+        ? rodImp.launchPos
+        : { x: resolvedTargetPos.x, y: tgtGroundY + 155, z: resolvedTargetPos.z };
+      const impactPos = rodImp
+        ? rodImp.impactPos
+        : { x: resolvedTargetPos.x, y: tgtGroundY + 0.15, z: resolvedTargetPos.z };
+      const uEff = Math.pow(activeOrbitalFallProgress, 1.18);
+      const rodY = launchPos.y + (impactPos.y - launchPos.y) * uEff;
+      const chaseDist = aspectVal < 0.85 ? 24 : 20;
+      const endFocusU = smooth01(Math.max(0, (activeOrbitalFallProgress - 0.62) / 0.38));
+      const lookY = rodY * (1 - endFocusU) + (tgtGroundY + 2.2) * endFocusU;
+      finalCamPos = {
+        x: resolvedTargetPos.x + chaseDist * 0.72,
+        y: Math.max(tgtGroundY + 4.5, lookY + 10.5 - endFocusU * 3.5),
+        z: resolvedTargetPos.z + chaseDist * 0.69,
+      };
+      finalCamTarget = {
+        x: resolvedTargetPos.x,
+        y: Math.max(tgtGroundY + 1.0, lookY),
+        z: resolvedTargetPos.z,
+      };
+      finalCamFov = 46;
+      finalTargetLabel = activeOrbitalCue.targetId ?? 'IMPACT';
+      finalFlashAlpha = 0;
+      finalShake = { x: 0, y: 0, z: 0 };
+    } else if (activeOrbitalPhase === 'impact') {
+      // Keep dramatic wide-low aftermath shot scaled by blastScale unless a newer CAM cue starts after tImpact
+      const hasNewerCam = currentCam.t > tImpact + 0.02;
+      if (!activeSignalLost && !hasNewerCam) {
+        const sc = Math.max(1.0, activeOrbitalCue.blastScale);
+        const holdDist = (aspectVal < 0.85 ? 18 : 14.5) * Math.min(2.2, 0.78 + sc * 0.34);
+        finalCamPos = {
+          x: resolvedTargetPos.x + holdDist * 0.74,
+          y: Math.max(tgtGroundY + 3.2, tgtGroundY + holdDist * 0.32),
+          z: resolvedTargetPos.z + holdDist * 0.67,
+        };
+        finalCamTarget = {
+          x: resolvedTargetPos.x,
+          y: tgtGroundY + 2.0 * Math.min(2.0, sc * 0.55),
+          z: resolvedTargetPos.z,
+        };
+        finalCamFov = 46;
+        finalTargetLabel = activeOrbitalCue.targetId ?? 'IMPACT';
+        finalPreset = 'IMPACT_SHAKE';
+      }
+      if (!activeSignalLost) {
+        const impactAge = Math.max(0, t - tImpact);
+        const orbitalImpactFlash =
+          impactAge <= 0.36 ? Math.pow(1 - impactAge / 0.36, 1.45) * 0.94 : 0;
+        finalFlashAlpha = Math.max(finalFlashAlpha, orbitalImpactFlash);
+      }
+    }
+  }
+
   return {
     t: scriptT,
     sceneId: timeline.sceneId,
@@ -6240,17 +6595,18 @@ export function evaluateTacAtTime(
     activeMatchCut,
     activeHudStat,
     activeSignalLost,
+    activeOrbitalStrike,
     timeScale,
     activeCallouts,
     activeLocks,
     camera: {
-      preset: activePose.preset,
+      preset: finalPreset,
       pos: finalCamPos,
       target: finalCamTarget,
       fov: finalCamFov,
-      targetLabel: activePose.targetLabel,
-      shake: activePose.shake,
-      flashAlpha: activePose.flashAlpha,
+      targetLabel: finalTargetLabel,
+      shake: finalShake,
+      flashAlpha: finalFlashAlpha,
       hitstopActive: activePose.hitstopActive,
       gun: activePose.gun,
     },
