@@ -118,6 +118,7 @@ export interface TacCameraCue {
   alt?: number;
   dist?: number;
   pad?: number;
+  blend?: number;
   pos?: Vec3;
   target?: Vec3;
 }
@@ -1397,6 +1398,7 @@ function parseKeyValTokens(
   dist?: number;
   pad?: number;
   dust?: number;
+  blend?: number;
   pos?: Vec3;
   target?: Vec3;
 } {
@@ -1433,6 +1435,7 @@ function parseKeyValTokens(
     dist?: number;
     pad?: number;
     dust?: number;
+    blend?: number;
     pos?: Vec3;
     target?: Vec3;
   } = {};
@@ -1577,6 +1580,10 @@ function parseKeyValTokens(
         const n = Number(val);
         if (Number.isFinite(n) && n >= 0) out.dust = Math.max(0, Math.min(4.0, n));
         else warnings.push({ line, severity: 'warning', message: `Invalid dust="${val}"`, raw });
+      } else if (key === 'blend') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) out.blend = Math.max(0, Math.min(20, n));
+        else warnings.push({ line, severity: 'warning', message: `Invalid blend="${val}"`, raw });
       } else if (key === 'pos') {
         const vec = parseVec3Token(val);
         if (vec) out.pos = vec;
@@ -2025,6 +2032,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           alt: opts.alt,
           dist: opts.dist,
           pad: opts.pad,
+          blend: opts.blend,
           pos: opts.pos,
           target: opts.target,
         });
@@ -4659,56 +4667,21 @@ export function evaluateTacAtTime(
   }
 
   // Active camera cue at timestamp scriptT (never delayed by XRAY slow-mo warps)
-  let activeCam = timeline.cameras[0];
+  let activeCamIdx = 0;
   for (let i = 0; i < timeline.cameras.length; i++) {
-    if (timeline.cameras[i].t <= scriptT) activeCam = timeline.cameras[i];
+    if (timeline.cameras[i].t <= scriptT) activeCamIdx = i;
     else break;
   }
-
-  const uA =
-    (activeCam.primaryId ? units[activeCam.primaryId] : undefined) ??
-    unitList.find((u) => u.team === 'blue') ??
-    unitList[0];
-  const uB =
-    (activeCam.secondaryId ? units[activeCam.secondaryId] : undefined) ??
-    unitList.find((u) => u.id !== uA?.id && u.team === 'red') ??
-    undefined;
-
-  const posA: Vec3 = uA ? uA.pos : { x: -4, y: 0, z: 0 };
-  const yawA = uA ? uA.yawRad : 0;
-  const posB: Vec3 = uB
-    ? uB.pos
-    : {
-        x: posA.x + Math.cos(yawA) * 10,
-        y: posA.y,
-        z: posA.z - Math.sin(yawA) * 10,
-      };
-
-  const unitFocus = (u: EvaluatedTacUnit | undefined, fallback: Vec3): Vec3 => {
-    const p = u ? u.pos : fallback;
-    return { x: p.x, y: p.y + (p.y > 1.8 ? 0.35 : 1.05), z: p.z };
-  };
-
-  const fA = unitFocus(uA, posA);
-  const fB = unitFocus(uB, posB);
-
-  const dxAB = fB.x - fA.x;
-  const dyAB = fB.y - fA.y;
-  const dzAB = fB.z - fA.z;
-  const distAB = Math.max(2.5, Math.hypot(dxAB, dyAB, dzAB));
-  const dirAB: Vec3 = { x: dxAB / distAB, y: dyAB / distAB, z: dzAB / distAB };
-  // Horizontal right vector relative to dirAB (dirAB x UP)
-  const hLen = Math.max(1e-4, Math.hypot(dirAB.x, dirAB.z));
-  const dirABHoriz: Vec3 = { x: dirAB.x / hLen, y: 0, z: dirAB.z / hLen };
-  const rightAB: Vec3 = { x: -dirAB.z / hLen, y: 0, z: dirAB.x / hLen };
-  const fwdA: Vec3 = { x: Math.cos(yawA), y: 0, z: -Math.sin(yawA) };
-  const rightA: Vec3 = { x: Math.sin(yawA), y: 0, z: Math.cos(yawA) };
+  const currentCam = timeline.cameras[activeCamIdx];
+  let prevCam: TacCameraCue | null = null;
+  for (let i = activeCamIdx - 1; i >= 0; i--) {
+    if (timeline.cameras[i].t < currentCam.t - 1e-4) {
+      prevCam = timeline.cameras[i];
+      break;
+    }
+  }
 
   const safeAspect = Math.max(0.3, Math.min(2.5, aspect || 9 / 16));
-  const vFovRad = (Math.max(12, Math.min(95, activeCam.fov)) * Math.PI) / 180;
-  const tanHalfV = Math.max(0.08, Math.tan(vFovRad * 0.5));
-  const tanHalfH = Math.max(0.06, tanHalfV * safeAspect);
-
   const PORTRAIT_FRAME_PAD = 1.65;
   const LANDSCAPE_FRAME_PAD = 1.45;
   const unitBoxMetrics = (u: EvaluatedTacUnit | undefined) => {
@@ -4742,15 +4715,59 @@ export function evaluateTacAtTime(
       radius: Math.max(0.8, u?.boundingRadius ?? Math.hypot(length, height, width) * 0.5),
     };
   };
-  const computeBoxFramedDist = (radius: number, tightFactor = 1.0): number => {
-    const pad = activeCam.pad ?? (safeAspect < 0.85 ? PORTRAIT_FRAME_PAD : LANDSCAPE_FRAME_PAD);
-    const paddedR = Math.max(1.0, radius * pad * tightFactor);
-    return Math.max(paddedR / tanHalfV, paddedR / tanHalfH);
+  const unitFocus = (u: EvaluatedTacUnit | undefined, fallback: Vec3): Vec3 => {
+    const p = u ? u.pos : fallback;
+    return { x: p.x, y: p.y + (p.y > 1.8 ? 0.35 : 1.05), z: p.z };
   };
-  const metricsA = unitBoxMetrics(uA);
-  const metricsB = unitBoxMetrics(uB);
 
-  const tSinceCut = Math.max(0, t - activeCam.t);
+  const resolveCameraCuePose = (activeCam: TacCameraCue) => {
+    const uA =
+      (activeCam.primaryId ? units[activeCam.primaryId] : undefined) ??
+      unitList.find((u) => u.team === 'blue') ??
+      unitList[0];
+    const uB =
+      (activeCam.secondaryId ? units[activeCam.secondaryId] : undefined) ??
+      unitList.find((u) => u.id !== uA?.id && u.team === 'red') ??
+      undefined;
+
+    const posA: Vec3 = uA ? uA.pos : { x: -4, y: 0, z: 0 };
+    const yawA = uA ? uA.yawRad : 0;
+    const posB: Vec3 = uB
+      ? uB.pos
+      : {
+          x: posA.x + Math.cos(yawA) * 10,
+          y: posA.y,
+          z: posA.z - Math.sin(yawA) * 10,
+        };
+
+    const fA = unitFocus(uA, posA);
+    const fB = unitFocus(uB, posB);
+
+    const dxAB = fB.x - fA.x;
+    const dyAB = fB.y - fA.y;
+    const dzAB = fB.z - fA.z;
+    const distAB = Math.max(2.5, Math.hypot(dxAB, dyAB, dzAB));
+    const dirAB: Vec3 = { x: dxAB / distAB, y: dyAB / distAB, z: dzAB / distAB };
+    // Horizontal right vector relative to dirAB (dirAB x UP)
+    const hLen = Math.max(1e-4, Math.hypot(dirAB.x, dirAB.z));
+    const dirABHoriz: Vec3 = { x: dirAB.x / hLen, y: 0, z: dirAB.z / hLen };
+    const rightAB: Vec3 = { x: -dirAB.z / hLen, y: 0, z: dirAB.x / hLen };
+    const fwdA: Vec3 = { x: Math.cos(yawA), y: 0, z: -Math.sin(yawA) };
+    const rightA: Vec3 = { x: Math.sin(yawA), y: 0, z: Math.cos(yawA) };
+
+    const vFovRad = (Math.max(12, Math.min(95, activeCam.fov)) * Math.PI) / 180;
+    const tanHalfV = Math.max(0.08, Math.tan(vFovRad * 0.5));
+    const tanHalfH = Math.max(0.06, tanHalfV * safeAspect);
+
+    const computeBoxFramedDist = (radius: number, tightFactor = 1.0): number => {
+      const pad = activeCam.pad ?? (safeAspect < 0.85 ? PORTRAIT_FRAME_PAD : LANDSCAPE_FRAME_PAD);
+      const paddedR = Math.max(1.0, radius * pad * tightFactor);
+      return Math.max(paddedR / tanHalfV, paddedR / tanHalfH);
+    };
+    const metricsA = unitBoxMetrics(uA);
+    const metricsB = unitBoxMetrics(uB);
+
+    const tSinceCut = Math.max(0, t - activeCam.t);
 
   // Check nearest impact / major impact (damage >= 60 or EXPLODE) / CRASH_IMPACT <= 0.45-0.65s old
   let latestImpSec = -999;
@@ -5275,15 +5292,18 @@ export function evaluateTacAtTime(
     let dropUnit: EvaluatedTacUnit | null = null;
     let activeDrop: DropInInterval | null = null;
     const candidates: EvaluatedTacUnit[] = [];
-    if (uA && uA.visible) candidates.push(uA);
-    if (uB && uB.visible && uB.id !== uA?.id) candidates.push(uB);
+    if (uA) candidates.push(uA);
+    if (uB && uB.id !== uA?.id) candidates.push(uB);
     for (let ci = 0; ci < candidates.length; ci++) {
       const cand = candidates[ci];
       const uDrops = dropsByUnit.get(cand.id) ?? [];
       for (let di = uDrops.length - 1; di >= 0; di--) {
         const d = uDrops[di];
-        // Match any DROP_IN that starts during this CAM cue or is still airborne when this CAM cue begins
-        if (t >= d.tStart && d.tStart + d.dur >= activeCam.t - 0.15) {
+        // Match any DROP_IN that starts during this CAM cue or within a 2-frame boundary window so we never flash wide
+        if (
+          (t >= d.tStart || (d.tStart >= activeCam.t - 0.2 && d.tStart <= activeCam.t + 0.2 && scriptT >= activeCam.t)) &&
+          d.tStart + d.dur >= activeCam.t - 0.15
+        ) {
           dropUnit = cand;
           activeDrop = d;
           break;
@@ -5494,6 +5514,67 @@ export function evaluateTacAtTime(
       })()
     : 0;
 
+    return {
+      preset: activeCam.preset,
+      pos: camPos,
+      target: camTarget,
+      fov: punchFov,
+      targetLabel,
+      shake: impFb.shake,
+      flashAlpha:
+        activeCam.preset === 'IMPACT_SHAKE' || hasRecentCrash || hasRecentMajor || missileImpactHold
+          ? Math.max(impFb.flashAlpha, missileFlash)
+          : 0,
+      hitstopActive,
+      gun: activeCam.gun,
+    };
+  };
+
+  const activePose = resolveCameraCuePose(currentCam);
+  let finalCamPos = activePose.pos;
+  let finalCamTarget = activePose.target;
+  let finalCamFov = activePose.fov;
+
+  // Smoothly ease-blend camera position (including alt/dist), lookAt & FOV over blend=<sec> (default 0.3s)
+  // across adjacent CAM cues (keeping hard cuts for SIGNAL_LOST and CHASE unless blend= is set)
+  const hasExplicitBlend = currentCam.blend !== undefined;
+  const camTransitionDurSec = hasExplicitBlend ? currentCam.blend! : 0.3;
+  const cutAge = scriptT - currentCam.t;
+  const isChaseCut =
+    currentCam.preset === 'CHASE' || prevCam?.preset === 'CHASE';
+  const isSignalLostCut =
+    Boolean(activeSignalLost) ||
+    timeline.signalLosts.some(
+      (sig) => sig.t <= currentCam.t + 0.08 && sig.t + sig.dur >= currentCam.t - 0.12,
+    );
+  const allowTransitionBlend =
+    Boolean(prevCam) &&
+    !isSignalLostCut &&
+    camTransitionDurSec > 1e-4 &&
+    (hasExplicitBlend || !isChaseCut);
+  if (
+    prevCam &&
+    allowTransitionBlend &&
+    cutAge >= 0 &&
+    cutAge < camTransitionDurSec
+  ) {
+    const prevPose = resolveCameraCuePose(prevCam);
+    const blendU = smooth01(cutAge / camTransitionDurSec);
+    finalCamPos = {
+      x: prevPose.pos.x + (activePose.pos.x - prevPose.pos.x) * blendU,
+      y: prevPose.pos.y + (activePose.pos.y - prevPose.pos.y) * blendU,
+      z: prevPose.pos.z + (activePose.pos.z - prevPose.pos.z) * blendU,
+    };
+    finalCamTarget = {
+      x: prevPose.target.x + (activePose.target.x - prevPose.target.x) * blendU,
+      y: prevPose.target.y + (activePose.target.y - prevPose.target.y) * blendU,
+      z: prevPose.target.z + (activePose.target.z - prevPose.target.z) * blendU,
+    };
+    finalCamFov = prevPose.fov + (activePose.fov - prevPose.fov) * blendU;
+    const blendGround = sampleGroundHeight(timeline.terrain, finalCamPos.x, finalCamPos.z);
+    finalCamPos.y = Math.max(blendGround + 1.8, finalCamPos.y);
+  }
+
   return {
     t: scriptT,
     sceneId: timeline.sceneId,
@@ -5526,18 +5607,15 @@ export function evaluateTacAtTime(
     activeCallouts,
     activeLocks,
     camera: {
-      preset: activeCam.preset,
-      pos: camPos,
-      target: camTarget,
-      fov: punchFov,
-      targetLabel,
-      shake: impFb.shake,
-      flashAlpha:
-        activeCam.preset === 'IMPACT_SHAKE' || hasRecentCrash || hasRecentMajor || missileImpactHold
-          ? Math.max(impFb.flashAlpha, missileFlash)
-          : 0,
-      hitstopActive,
-      gun: activeCam.gun,
+      preset: activePose.preset,
+      pos: finalCamPos,
+      target: finalCamTarget,
+      fov: finalCamFov,
+      targetLabel: activePose.targetLabel,
+      shake: activePose.shake,
+      flashAlpha: activePose.flashAlpha,
+      hitstopActive: activePose.hitstopActive,
+      gun: activePose.gun,
     },
   };
 }
