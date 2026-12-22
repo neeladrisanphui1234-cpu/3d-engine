@@ -244,6 +244,7 @@ function projectTacOverlaySnapshot(
   const radar = frame.activeRadar;
   const lensSmear = frame.activeLensSmear;
   const signalLost = frame.activeSignalLost ?? null;
+  const matchCut = frame.activeMatchCut ?? null;
   const voxMap = frame.activeVoxMap;
   const callouts: ProjectedTacCallout[] = [];
   const locks: ProjectedTacLockOn[] = [];
@@ -362,7 +363,8 @@ function projectTacOverlaySnapshot(
       ? `fb:${fallbackTicker.valueText}`
       : '';
   const sigLostSig = signalLost ? `${signalLost.id}:${Math.round(signalLost.age * 24)}` : '';
-  const sig = `${isFlir ? 1 : 0}|${flirGun}|${filterMode ?? ''}|${filterCss}|${Math.round(hudAlt)}|${Math.round(hudRng)}|${isMapZoom ? 1 : 0}|${xrayActive ? 1 : 0}|${hsSig}|${radarSig}|${smearSig}|${voxMapSig}|${coSig}|${lkSig}|${mkSig}|${silSig}|${toggleSig}|${sigLostSig}`;
+  const matchCutSig = matchCut ? `${matchCut.id}:${Math.round(matchCut.progress * 30)}` : '';
+  const sig = `${isFlir ? 1 : 0}|${flirGun}|${filterMode ?? ''}|${filterCss}|${Math.round(hudAlt)}|${Math.round(hudRng)}|${isMapZoom ? 1 : 0}|${xrayActive ? 1 : 0}|${hsSig}|${radarSig}|${smearSig}|${voxMapSig}|${coSig}|${lkSig}|${mkSig}|${silSig}|${toggleSig}|${sigLostSig}|${matchCutSig}`;
 
   return {
     snapshot: {
@@ -389,6 +391,7 @@ function projectTacOverlaySnapshot(
       blueprintMode,
       isLandscape: isLandscapeCam,
       signalLost,
+      matchCut,
     },
     sig,
   };
@@ -662,7 +665,7 @@ export const StageLabPanel: React.FC<{
   const [pasteText, setPasteText] = useState<string>('');
   const [pasteFeedback, setPasteFeedback] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [lastPastedManifest, setLastPastedManifest] = useState<string | null>(null);
-  const [exportQuality, setExportQuality] = useState<'720p30' | '1080p60'>('1080p60');
+  const [exportQuality, setExportQuality] = useState<'360p30' | '480p30' | '720p30' | '1080p60'>('1080p60');
   const [exportAspect, setExportAspect] = useState<'9:16' | '16:9'>('9:16');
   const [orbitEditMode, setOrbitEditMode] = useState<boolean>(false);
   const [showCamPath, setShowCamPath] = useState<boolean>(true);
@@ -2932,13 +2935,20 @@ export const StageLabPanel: React.FC<{
     const prevW = Math.max(2, Math.round(sizeVec.x));
     const prevH = Math.max(2, Math.round(sizeVec.y));
 
-    const isMaster = exportQuality === '1080p60';
     const isLandscape = exportAspect === '16:9';
-    const exportW = isLandscape ? (isMaster ? 1920 : 1280) : isMaster ? 1080 : 720;
-    const exportH = isLandscape ? (isMaster ? 1080 : 720) : isMaster ? 1920 : 1280;
+    const qualitySpec =
+      exportQuality === '1080p60'
+        ? { w: 1920, h: 1080, fps: 60, bitrate: 16_000_000 }
+        : exportQuality === '720p30'
+          ? { w: 1280, h: 720, fps: 30, bitrate: 8_000_000 }
+          : exportQuality === '480p30'
+            ? { w: 854, h: 480, fps: 30, bitrate: 3_000_000 }
+            : { w: 640, h: 360, fps: 30, bitrate: 1_500_000 };
+    const exportW = isLandscape ? qualitySpec.w : qualitySpec.h;
+    const exportH = isLandscape ? qualitySpec.h : qualitySpec.w;
     const exportAspectTag = isLandscape ? '16x9' : '9x16';
-    const fps = isMaster ? 60 : 30;
-    const targetBitrate = isMaster ? 16_000_000 : 8_000_000;
+    const fps = qualitySpec.fps;
+    const targetBitrate = qualitySpec.bitrate;
     const totalFrames = Math.max(1, Math.round(activeDuration * fps));
     let encoderWarning: string | null = null;
     const activeTerrain = isCommandMode ? compiledTac.terrain : sandbox.terrain;
@@ -3177,11 +3187,18 @@ export const StageLabPanel: React.FC<{
   };
 
   const handleExportCueJsonOnly = () => {
-    const isMaster = exportQuality === '1080p60';
     const isLandscape = exportAspect === '16:9';
-    const width = isLandscape ? (isMaster ? 1920 : 1280) : isMaster ? 1080 : 720;
-    const height = isLandscape ? (isMaster ? 1080 : 720) : isMaster ? 1920 : 1280;
-    const fps = isMaster ? 60 : 30;
+    const qualitySpec =
+      exportQuality === '1080p60'
+        ? { w: 1920, h: 1080, fps: 60 }
+        : exportQuality === '720p30'
+          ? { w: 1280, h: 720, fps: 30 }
+          : exportQuality === '480p30'
+            ? { w: 854, h: 480, fps: 30 }
+            : { w: 640, h: 360, fps: 30 };
+    const width = isLandscape ? qualitySpec.w : qualitySpec.h;
+    const height = isLandscape ? qualitySpec.h : qualitySpec.w;
+    const fps = qualitySpec.fps;
     const sidecarOpts = {
       aspect: exportAspect,
       fps,
@@ -3381,13 +3398,15 @@ export const StageLabPanel: React.FC<{
               </select>
               <select
                 value={exportQuality}
-                onChange={(e) => setExportQuality(e.target.value as '720p30' | '1080p60')}
+                onChange={(e) => setExportQuality(e.target.value as '360p30' | '480p30' | '720p30' | '1080p60')}
                 disabled={exportState.active}
                 title="Export resolution and frame rate"
                 className="text-[11px] bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200 disabled:opacity-50"
               >
                 <option value="1080p60">1080p60 (Master)</option>
                 <option value="720p30">720p30 (Fast)</option>
+                <option value="480p30">480p30 (Draft)</option>
+                <option value="360p30">360p30 (Quick)</option>
               </select>
               <button
                 type="button"
@@ -3465,13 +3484,15 @@ export const StageLabPanel: React.FC<{
               </select>
               <select
                 value={exportQuality}
-                onChange={(e) => setExportQuality(e.target.value as '720p30' | '1080p60')}
+                onChange={(e) => setExportQuality(e.target.value as '360p30' | '480p30' | '720p30' | '1080p60')}
                 disabled={exportState.active}
                 title="Export resolution and frame rate"
                 className="text-[11px] bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200 disabled:opacity-50"
               >
                 <option value="1080p60">1080p60 (Master)</option>
                 <option value="720p30">720p30 (Fast)</option>
+                <option value="480p30">480p30 (Draft)</option>
+                <option value="360p30">360p30 (Quick)</option>
               </select>
               <button
                 type="button"
@@ -5137,13 +5158,15 @@ export const StageLabPanel: React.FC<{
                 </div>
                 <select
                   value={exportQuality}
-                  onChange={(e) => setExportQuality(e.target.value as '720p30' | '1080p60')}
+                  onChange={(e) => setExportQuality(e.target.value as '360p30' | '480p30' | '720p30' | '1080p60')}
                   disabled={exportState.active}
                   title="Export resolution and frame rate"
                   className="text-[11px] bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200 disabled:opacity-50"
                 >
                   <option value="1080p60">1080p60 (Master)</option>
                   <option value="720p30">720p30 (Fast)</option>
+                  <option value="480p30">480p30 (Draft)</option>
+                  <option value="360p30">360p30 (Quick)</option>
                 </select>
                 <button
                   type="button"

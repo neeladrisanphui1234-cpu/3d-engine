@@ -117,9 +117,18 @@ interface TacUnitVisual {
   wreckApplied: boolean;
   xraySwaps: Array<{ mesh: THREE.Mesh; orig: THREE.Material | THREE.Material[] }>;
   xrayApplied: boolean;
+  peelSwaps: Array<{
+    mesh: THREE.Mesh;
+    orig: THREE.Material | THREE.Material[];
+    peel: THREE.Material | THREE.Material[];
+    baseOpacity: number | number[];
+  }>;
+  peelClonedMats: THREE.Material[];
+  peelApplied: boolean;
   updateVisual: (t: number) => void;
   setWreckTint: (enabled: boolean) => void;
   setXrayMode: (enabled: boolean, xrayMat: THREE.Material) => void;
+  setXrayPeel: (opacity: number | null) => void;
   disposeVisual: () => void;
 }
 
@@ -872,6 +881,9 @@ function createTacUnitVisual(
     wreckApplied: false,
     xraySwaps: [],
     xrayApplied: false,
+    peelSwaps: [],
+    peelClonedMats: [],
+    peelApplied: false,
     updateVisual,
     setWreckTint: (enabled: boolean) => {
       if (enabled && visual.wreckSwaps.length === 0) {
@@ -918,6 +930,107 @@ function createTacUnitVisual(
         }
       }
     },
+    setXrayPeel: (opacity: number | null) => {
+      if (visual.xrayApplied) return;
+      const shouldEnable = opacity !== null && opacity < 0.995;
+      if (!shouldEnable) {
+        if (!visual.peelApplied) return;
+        for (let i = 0; i < visual.peelSwaps.length; i++) {
+          const sw = visual.peelSwaps[i];
+          sw.mesh.material = sw.orig;
+        }
+        visual.peelApplied = false;
+        if (visual.wreckApplied) {
+          for (let i = 0; i < visual.wreckSwaps.length; i++) {
+            const sw = visual.wreckSwaps[i];
+            sw.mesh.material = sw.wreck;
+          }
+        }
+        return;
+      }
+
+      if (visual.peelSwaps.length === 0) {
+        const cloneCache = new Map<THREE.Material, THREE.Material>();
+        const makePeel = (src: THREE.Material): { mat: THREE.Material; baseOp: number } => {
+          const existing = cloneCache.get(src);
+          const srcOp = typeof (src as { opacity?: number }).opacity === 'number'
+            ? (src as { opacity: number }).opacity
+            : 1;
+          if (existing) return { mat: existing, baseOp: srcOp };
+          const cloned = src.clone();
+          const cAny = cloned as { transparent?: boolean; depthWrite?: boolean; opacity?: number };
+          cAny.transparent = true;
+          cAny.depthWrite = false;
+          cAny.opacity = srcOp;
+          cloneCache.set(src, cloned);
+          visual.peelClonedMats.push(cloned);
+          return { mat: cloned, baseOp: srcOp };
+        };
+        const collect = (obj: THREE.Object3D) => {
+          obj.traverse((node) => {
+            const m = node as THREE.Mesh;
+            if (
+              !m.isMesh ||
+              !m.material ||
+              m.userData?.excludeFromBounds ||
+              m.userData?.isCelInkEdge
+            ) {
+              return;
+            }
+            if (/internal|interior|engine|crew|ammo|core|seat/i.test(m.name || '')) {
+              return;
+            }
+            if (Array.isArray(m.material)) {
+              const peelArr: THREE.Material[] = [];
+              const baseOps: number[] = [];
+              for (let k = 0; k < m.material.length; k++) {
+                const res = makePeel(m.material[k]);
+                peelArr.push(res.mat);
+                baseOps.push(res.baseOp);
+              }
+              visual.peelSwaps.push({
+                mesh: m,
+                orig: m.material,
+                peel: peelArr,
+                baseOpacity: baseOps,
+              });
+            } else {
+              const res = makePeel(m.material);
+              visual.peelSwaps.push({
+                mesh: m,
+                orig: m.material,
+                peel: res.mat,
+                baseOpacity: res.baseOp,
+              });
+            }
+          });
+        };
+        collect(visual.fallbackGroup);
+        if (visual.glbGroup) collect(visual.glbGroup);
+      }
+
+      const clampedOp = Math.max(0.02, Math.min(1, opacity!));
+      for (let i = 0; i < visual.peelSwaps.length; i++) {
+        const sw = visual.peelSwaps[i];
+        if (!visual.peelApplied) {
+          sw.mesh.material = sw.peel;
+        }
+        if (Array.isArray(sw.peel) && Array.isArray(sw.baseOpacity)) {
+          for (let k = 0; k < sw.peel.length; k++) {
+            const pMat = sw.peel[k] as { opacity?: number };
+            if (typeof pMat.opacity === 'number') {
+              pMat.opacity = sw.baseOpacity[k] * clampedOp;
+            }
+          }
+        } else if (!Array.isArray(sw.peel) && !Array.isArray(sw.baseOpacity)) {
+          const pMat = sw.peel as { opacity?: number };
+          if (typeof pMat.opacity === 'number') {
+            pMat.opacity = sw.baseOpacity * clampedOp;
+          }
+        }
+      }
+      visual.peelApplied = true;
+    },
     disposeVisual: () => {
       if (visual.xrayApplied) {
         for (let i = 0; i < visual.xraySwaps.length; i++) {
@@ -926,6 +1039,17 @@ function createTacUnitVisual(
         visual.xraySwaps = [];
         visual.xrayApplied = false;
       }
+      if (visual.peelApplied) {
+        for (let i = 0; i < visual.peelSwaps.length; i++) {
+          visual.peelSwaps[i].mesh.material = visual.peelSwaps[i].orig;
+        }
+        visual.peelApplied = false;
+      }
+      for (let i = 0; i < visual.peelClonedMats.length; i++) {
+        visual.peelClonedMats[i].dispose();
+      }
+      visual.peelSwaps = [];
+      visual.peelClonedMats = [];
       for (let i = 0; i < visual.wreckSwaps.length; i++) {
         visual.wreckSwaps[i].mesh.material = visual.wreckSwaps[i].orig;
       }
@@ -1217,6 +1341,13 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
   rodPlasmaGeo.rotateZ(Math.PI / 2);
   const rodVaporConeGeo = new THREE.ConeGeometry(1.18, 2.6, 20, 1, true);
   rodVaporConeGeo.rotateZ(Math.PI / 2);
+  // Long tapered re-entry plasma column trailing straight back along -x toward y >= 120m
+  const rodStreakOuterGeo = new THREE.CylinderGeometry(0.24, 1.55, 1, 14, 1, true);
+  rodStreakOuterGeo.rotateZ(Math.PI / 2);
+  rodStreakOuterGeo.translate(-0.5, 0, 0);
+  const rodStreakCoreGeo = new THREE.CylinderGeometry(0.08, 0.62, 1, 12, 1, true);
+  rodStreakCoreGeo.rotateZ(Math.PI / 2);
+  rodStreakCoreGeo.translate(-0.5, 0, 0);
 
   disposables.push(
     apfsdsBodyGeo,
@@ -1235,6 +1366,8 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     rodFinGeo,
     rodPlasmaGeo,
     rodVaporConeGeo,
+    rodStreakOuterGeo,
+    rodStreakCoreGeo,
   );
 
   const steelMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.85, roughness: 0.25 });
@@ -1274,6 +1407,8 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     rodGroup: THREE.Group;
     rodPlasma: THREE.Mesh;
     rodVaporCone: THREE.Mesh;
+    rodStreakOuter: THREE.Mesh;
+    rodStreakCore: THREE.Mesh;
     samFlame: THREE.Mesh;
     rocketFlame: THREE.Mesh;
     tracer: THREE.Mesh;
@@ -1406,7 +1541,21 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     rodCore.position.x = -0.7;
     const rodVaporCone = new THREE.Mesh(rodVaporConeGeo, rdVaporMat);
     rodVaporCone.position.x = 0.55;
-    rodGroup.add(rdBody, rdNose, rdFinV, rdFinH, rodPlasma, rodCore, rodVaporCone);
+    const rodStreakOuter = new THREE.Mesh(rodStreakOuterGeo, rdPlasmaMat);
+    rodStreakOuter.position.x = 0.15;
+    const rodStreakCore = new THREE.Mesh(rodStreakCoreGeo, rdCoreMat);
+    rodStreakCore.position.x = 0.25;
+    rodGroup.add(
+      rdBody,
+      rdNose,
+      rdFinV,
+      rdFinH,
+      rodPlasma,
+      rodCore,
+      rodVaporCone,
+      rodStreakOuter,
+      rodStreakCore,
+    );
 
     root.add(shellGroup, rocketGroup, samGroup, rodGroup);
     group.add(root);
@@ -1418,6 +1567,8 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       rodGroup,
       rodPlasma,
       rodVaporCone,
+      rodStreakOuter,
+      rodStreakCore,
       samFlame,
       rocketFlame,
       tracer,
@@ -1880,6 +2031,25 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     drop.userData.excludeFromBounds = true;
     group.add(drop);
     geyserPool.push(drop);
+  }
+
+  // Lightweight pooled dark-gray stone spheres for THROW parabolic arc cues
+  const thrownRockGeo = new THREE.SphereGeometry(1, 7, 6);
+  const thrownRockMat = new THREE.MeshStandardMaterial({
+    color: 0x4b5563,
+    roughness: 0.92,
+    metalness: 0.06,
+  });
+  disposables.push(thrownRockGeo, thrownRockMat);
+  const thrownRockPool: THREE.Mesh[] = [];
+  for (let i = 0; i < 24; i++) {
+    const stone = new THREE.Mesh(thrownRockGeo, thrownRockMat);
+    stone.visible = false;
+    stone.castShadow = false;
+    stone.receiveShadow = false;
+    stone.userData.excludeFromBounds = true;
+    group.add(stone);
+    thrownRockPool.push(stone);
   }
 
   // Subtle deterministic night_tracer starfield hemisphere
@@ -2510,7 +2680,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         const pose: StylizedHumanPoseState =
           u.speed > 0.35
             ? 'run'
-            : u.recoilPulse > 0.05
+            : u.recoilPulse > 0.05 || Boolean(u.throwActive)
               ? 'point'
               : u.hitFlash > 0.1 || u.hp < 50
                 ? 'cover'
@@ -2594,6 +2764,18 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         ? !u.isBoat && u.visible
         : Boolean(frame.activeXray && frame.activeXray.actorId === u.id);
       vis.setXrayMode(isXrayTarget, xrayWireMat);
+
+      // Reversible XRAY_PEEL translucent outer shell fade in place
+      let peelOpacity: number | null = null;
+      if (!isXrayTarget && frame.activeXrayPeels && frame.activeXrayPeels.length > 0) {
+        for (let pi = 0; pi < frame.activeXrayPeels.length; pi++) {
+          const pe = frame.activeXrayPeels[pi];
+          if (pe.actorId === u.id) {
+            peelOpacity = peelOpacity === null ? pe.currentOpacity : Math.min(peelOpacity, pe.currentOpacity);
+          }
+        }
+      }
+      vis.setXrayPeel(peelOpacity);
 
       // Reset scale each frame so squash-and-stretch is 100% reversible when scrubbing
       vis.root.scale.set(1, 1, 1);
@@ -3302,24 +3484,34 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       slot.shellGroup.visible = !isSam && !isRocket && !isRod;
 
       if (isRod) {
-        const pulse = 0.9 + 0.28 * Math.abs(Math.sin(frame.t * 42 + i));
-        slot.rodPlasma.scale.set(pulse * 1.28, 0.96 + pulse * 0.22, 0.96 + pulse * 0.22);
-        slot.rodVaporCone.scale.set(0.95 + pulse * 0.14, 1.0 + pulse * 0.18, 1.0 + pulse * 0.18);
-        (slot.rodVaporCone.material as THREE.MeshBasicMaterial).opacity = 0.36 + 0.14 * pulse;
+        const pulse = 0.92 + 0.34 * Math.abs(Math.sin(frame.t * 48 + i));
+        const heatRamp = 0.85 + Math.min(1, p.progress) * 0.65;
+        slot.rodPlasma.scale.set(pulse * 1.65 * heatRamp, (1.1 + pulse * 0.32) * heatRamp, (1.1 + pulse * 0.32) * heatRamp);
+        slot.rodVaporCone.scale.set(1.05 + pulse * 0.18, (1.15 + pulse * 0.25) * heatRamp, (1.15 + pulse * 0.25) * heatRamp);
+        (slot.rodVaporCone.material as THREE.MeshBasicMaterial).opacity = Math.min(0.85, 0.48 + 0.2 * pulse);
+        // Stretch blazing plasma re-entry trail all the way back toward launch altitude (y >= 120m)
+        const fallSpan = Math.hypot(
+          p.launchPos.x - p.pos.x,
+          p.launchPos.y - p.pos.y,
+          p.launchPos.z - p.pos.z,
+        );
+        const streakLen = Math.min(130, Math.max(26, fallSpan + 8));
+        slot.rodStreakOuter.scale.set(streakLen, (1.05 + pulse * 0.22) * heatRamp, (1.05 + pulse * 0.22) * heatRamp);
+        slot.rodStreakCore.scale.set(streakLen * 0.98, 0.95 + pulse * 0.18, 0.95 + pulse * 0.18);
         for (let k = 1; k <= TRAIL_SAMPLES_PER_PROJ; k++) {
           const spr = trailPool[trailIdx++];
           if (!spr) break;
           spr.visible = true;
           spr.position.set(
-            p.pos.x - p.dir.x * (k * 1.05),
-            p.pos.y - p.dir.y * (k * 1.05),
-            p.pos.z - p.dir.z * (k * 1.05),
+            p.pos.x - p.dir.x * (k * 3.8),
+            p.pos.y - p.dir.y * (k * 3.8),
+            p.pos.z - p.dir.z * (k * 3.8),
           );
-          const sz = 0.95 + k * 0.42;
+          const sz = (2.3 + k * 0.95) * (0.9 + pulse * 0.14);
           spr.scale.set(sz, sz, 1);
           const tMat = spr.material as THREE.SpriteMaterial;
-          tMat.color.setHex(k <= 2 ? 0xffe8a3 : 0xff8a24);
-          tMat.opacity = Math.max(0, 0.88 - k * 0.11);
+          tMat.color.setHex(k <= 2 ? 0xfffbeb : k <= 4 ? 0xffb732 : 0xff621a);
+          tMat.opacity = Math.max(0, 0.96 - k * 0.11);
         }
       } else if (isSam) {
         slot.samFlame.visible = p.boosterLit;
@@ -3398,6 +3590,20 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     }
     for (let i = geyserIdx; i < geyserPool.length; i++) {
       geyserPool[i].visible = false;
+    }
+
+    // 3a) Lightweight dark-gray stone spheres for THROW parabolic arc cues
+    for (let i = 0; i < thrownRockPool.length; i++) {
+      const stone = thrownRockPool[i];
+      const rk = frame.thrownRocks[i];
+      if (!rk) {
+        stone.visible = false;
+        continue;
+      }
+      stone.visible = true;
+      stone.position.set(rk.pos.x, rk.pos.y, rk.pos.z);
+      stone.rotation.set(rk.rot.x, rk.rot.y, rk.rot.z);
+      stone.scale.setScalar(rk.radius);
     }
 
     // 3b) Brief expanding muzzle shock rings for APFSDS / tank shells (0..0.18s)
@@ -3690,21 +3896,27 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       }
       const u = Math.max(0, Math.min(1, sw.age / Math.max(0.01, sw.durationSec)));
       const easeOut = 1 - Math.pow(1 - u, 3);
-      const radius = Math.min(9.5, (0.75 + easeOut * 7.8) * sw.scale);
+      const isBigShock = sw.scale >= 2.0;
+      const maxRadius = isBigShock ? 28.0 : 9.5;
+      const radius = Math.min(maxRadius, (isBigShock ? 1.2 + easeOut * 9.8 : 0.75 + easeOut * 7.8) * sw.scale);
       ring.visible = true;
-      ring.position.set(sw.pos.x, sw.pos.y + 0.09, sw.pos.z);
-      ring.scale.set(radius, 0.85, radius);
-      (ring.material as THREE.MeshBasicMaterial).opacity = Math.max(0, Math.pow(1 - u, 1.35) * 0.78);
+      ring.position.set(sw.pos.x, sw.pos.y + (isBigShock ? 0.18 : 0.09), sw.pos.z);
+      ring.scale.set(radius, isBigShock ? 2.2 : 0.85, radius);
+      const swMat = ring.material as THREE.MeshBasicMaterial;
+      swMat.color.setHex(isBigShock ? 0xfff4d6 : 0xfef3c7);
+      swMat.opacity = Math.max(0, Math.pow(1 - u, isBigShock ? 1.15 : 1.35) * (isBigShock ? 0.95 : 0.78));
 
       if (core) {
         core.visible = true;
-        const isFlash = sw.age <= 0.055;
-        const cSz = (isFlash ? 4.8 : 1.9 + easeOut * 3.2) * sw.scale;
-        core.position.set(sw.pos.x, sw.pos.y + 0.65 + easeOut * 1.1, sw.pos.z);
+        const isFlash = isBigShock ? sw.age <= 0.16 : sw.age <= 0.055;
+        const cSz = isBigShock
+          ? (isFlash ? 11.5 - sw.age * 16 : 4.2 + easeOut * 6.8) * (sw.scale * 0.56)
+          : (isFlash ? 4.8 : 1.9 + easeOut * 3.2) * sw.scale;
+        core.position.set(sw.pos.x, sw.pos.y + (isBigShock ? 1.8 + easeOut * 2.8 : 0.65 + easeOut * 1.1), sw.pos.z);
         core.scale.set(cSz, cSz, 1);
         const cMat = core.material as THREE.SpriteMaterial;
-        cMat.color.setHex(isFlash ? 0xffffff : 0xffaa44);
-        cMat.opacity = isFlash ? 1.0 : Math.max(0, Math.pow(1 - u, 1.55) * 0.88);
+        cMat.color.setHex(isFlash ? 0xffffff : isBigShock ? 0xffbb55 : 0xffaa44);
+        cMat.opacity = isFlash ? 1.0 : Math.max(0, Math.pow(1 - u, isBigShock ? 1.25 : 1.55) * 0.92);
       }
     }
 

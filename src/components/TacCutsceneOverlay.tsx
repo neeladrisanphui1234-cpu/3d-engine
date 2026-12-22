@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import type {
   EvaluatedTacHudStat,
   EvaluatedTacLensSmear,
+  EvaluatedTacMatchCut,
   EvaluatedTacRadar,
   EvaluatedTacSignalLost,
   EvaluatedTacVoxMap,
@@ -165,6 +166,7 @@ export interface TacOverlaySnapshot {
   blueprintMode?: boolean;
   isLandscape?: boolean;
   signalLost?: EvaluatedTacSignalLost | null;
+  matchCut?: EvaluatedTacMatchCut | null;
 }
 
 export const EMPTY_TAC_OVERLAY: TacOverlaySnapshot = {
@@ -424,6 +426,7 @@ export function drawTacOverlaysToCanvas(
     fallbackTicker = null,
     blueprintMode = false,
     signalLost = null,
+    matchCut = null,
   } = snapshot;
   const s = width / 360; // scale cleanly from 9:16 design base to 720x1280 or any resolution
   const isThermalHud = isFlir || filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK';
@@ -873,6 +876,53 @@ export function drawTacOverlaysToCanvas(
     ctx.fillText(label, width * 0.5, height * 0.5, boxW - 18 * s);
     ctx.restore();
   }
+
+  // 7) MATCH_CUT subtle centered radial/iris frame-lock transition overlay
+  if (matchCut && matchCut.opacity > 0.01) {
+    ctx.save();
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const minDim = Math.min(width, height);
+    const pulse = Math.sin(matchCut.progress * Math.PI);
+    const r = minDim * (0.44 - pulse * 0.14);
+    const op = Math.max(0, Math.min(1, matchCut.opacity));
+
+    // Soft iris vignette outside the central lock ring
+    ctx.beginPath();
+    ctx.rect(0, 0, width, height);
+    ctx.arc(cx, cy, r, 0, Math.PI * 2, true);
+    ctx.fillStyle = `rgba(2, 6, 23, ${(0.38 * op).toFixed(3)})`;
+    ctx.fill('evenodd');
+
+    // Crisp primary match-lock ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(241, 245, 249, ${(0.82 * op).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1.5, 1.8 * s);
+    ctx.stroke();
+
+    // Subtle secondary concentric calibration ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, r + 9 * s, 0, Math.PI * 2);
+    ctx.setLineDash([6 * s, 6 * s]);
+    ctx.strokeStyle = `rgba(56, 189, 248, ${(0.42 * op).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1, 1.1 * s);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 4 delicate hairline cardinal alignment ticks
+    const tickLen = 10 * s;
+    ctx.strokeStyle = `rgba(241, 245, 249, ${(0.7 * op).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1, 1.2 * s);
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * (r - tickLen * 0.5), cy + Math.sin(a) * (r - tickLen * 0.5));
+      ctx.lineTo(cx + Math.cos(a) * (r + tickLen * 0.7), cy + Math.sin(a) * (r + tickLen * 0.7));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
 }
 
 export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot }) => {
@@ -900,6 +950,7 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
     blueprintMode = false,
     isLandscape = false,
     signalLost = null,
+    matchCut = null,
   } = snapshot;
   const isThermalHud = isFlir || filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK';
   const thermalBlack = filterMode === 'FLIR_BLACK';
@@ -1265,6 +1316,56 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
           </div>
         </div>
       )}
+
+      {/* 7) MATCH_CUT subtle centered radial/iris frame-lock overlay */}
+      {matchCut && matchCut.opacity > 0.01 && (() => {
+        const pulse = Math.sin(matchCut.progress * Math.PI);
+        const rPct = 44 - pulse * 14;
+        return (
+          <div
+            className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+            style={{ opacity: matchCut.opacity }}
+          >
+            <svg viewBox="0 0 100 100" className="w-full h-full" preserveAspectRatio="xMidYMid slice">
+              <defs>
+                <mask id="match-cut-iris-mask">
+                  <rect x="-50" y="-50" width="200" height="200" fill="white" />
+                  <circle cx="50" cy="50" r={rPct} fill="black" />
+                </mask>
+              </defs>
+              <rect
+                x="-50"
+                y="-50"
+                width="200"
+                height="200"
+                fill="rgba(2, 6, 23, 0.38)"
+                mask="url(#match-cut-iris-mask)"
+              />
+              <circle
+                cx="50"
+                cy="50"
+                r={rPct}
+                fill="none"
+                stroke="rgba(241, 245, 249, 0.82)"
+                strokeWidth="0.6"
+              />
+              <circle
+                cx="50"
+                cy="50"
+                r={rPct + 2.6}
+                fill="none"
+                stroke="rgba(56, 189, 248, 0.44)"
+                strokeWidth="0.35"
+                strokeDasharray="1.8 1.8"
+              />
+              <line x1={50} y1={50 - rPct - 2.2} x2={50} y2={50 - rPct + 1.6} stroke="rgba(241,245,249,0.72)" strokeWidth="0.4" />
+              <line x1={50} y1={50 + rPct - 1.6} x2={50} y2={50 + rPct + 2.2} stroke="rgba(241,245,249,0.72)" strokeWidth="0.4" />
+              <line x1={50 - rPct - 2.2} y1={50} x2={50 - rPct + 1.6} y2={50} stroke="rgba(241,245,249,0.72)" strokeWidth="0.4" />
+              <line x1={50 + rPct - 1.6} y1={50} x2={50 + rPct + 2.2} y2={50} stroke="rgba(241,245,249,0.72)" strokeWidth="0.4" />
+            </svg>
+          </div>
+        );
+      })()}
     </div>
   );
 };
