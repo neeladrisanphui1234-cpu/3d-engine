@@ -4334,47 +4334,56 @@ export function evaluateTacAtTime(
     const dMeta = timeline.unitDestructions[sp.id];
     if (dMeta && t >= dMeta.destroyedAt) continue;
 
-    // Emit radial terrain-matched dust burst on DROP_IN touchdown (scaled by dust=<num>, disabled at dust=0)
+    // Emit clearly visible terrain-matched rising dust ring/plume burst on DROP_IN touchdown (scaled by dust= and unit Box3 width; 0 disables)
     const unitDrops = dropsByUnit.get(sp.id) ?? [];
-    for (let dIdx = 0; dIdx < unitDrops.length; dIdx++) {
-      const dr = unitDrops[dIdx];
-      const dustScale = Math.max(0, dr.dust ?? 1.0);
-      if (dustScale <= 0) continue;
-      const tLand = dr.tStart + dr.dur;
-      const landAge = t - tLand;
-      const dustDur = Math.max(0.08, 0.85 * dustScale);
-      const swDur = Math.max(0.08, 0.48 * dustScale);
-      if (landAge >= 0 && landAge <= Math.max(dustDur, swDur)) {
-        const gY = sampleGroundHeight(timeline.terrain, dr.landX, dr.landZ);
-        if (landAge <= dustDur) {
+    if (unitDrops.length > 0) {
+      const liveB = liveUnitBounds?.[sp.id];
+      const bs = u.boundingBoxSize;
+      const spec = resolveRealWorldSizeSpec(sp.asset, inferGlbCategory(sp.asset));
+      const unitWidthM = liveB
+        ? Math.max(liveB.size.x, liveB.size.z)
+        : bs && bs.x > 0
+          ? Math.max(bs.x, bs.z)
+          : Math.max(1.8, spec.sizeM * 0.72);
+      const unitWidthScale = Math.max(0.85, Math.min(3.5, unitWidthM / 3.0));
+      const startFootprintR = Math.max(1.15, unitWidthM * 0.44);
+      const dropDustColorHex =
+        timeline.terrain === 'desert_dunes'
+          ? 0xc29864
+          : dustColorHex;
+
+      for (let dIdx = 0; dIdx < unitDrops.length; dIdx++) {
+        const dr = unitDrops[dIdx];
+        const dustScale = Math.max(0, dr.dust ?? 1.0);
+        if (dustScale <= 0) continue;
+        const tLand = dr.tStart + dr.dur;
+        const landAge = t - tLand;
+        const dustDur = Math.max(0.25, 0.9 * Math.min(1.65, 0.55 + 0.45 * dustScale));
+        if (landAge >= 0 && landAge <= dustDur) {
+          const gY = sampleGroundHeight(timeline.terrain, dr.landX, dr.landZ);
           const frac = landAge / dustDur;
-          const ringCount = Math.max(1, Math.round(10 * dustScale));
+          const easeOut = 1 - Math.pow(1 - frac, 2.2);
+          const ringCount = Math.min(18, Math.max(6, Math.round(12 * Math.min(1.5, dustScale))));
+          const fadeAlpha = Math.pow(Math.max(0, 1 - frac), 0.78);
+          const peakOpacity = Math.min(0.92, 0.78 * Math.max(0.4, dustScale));
           for (let k = 0; k < ringCount; k++) {
             const ang = (k / ringCount) * Math.PI * 2 + dIdx * 0.4;
-            const dist = (0.8 + frac * 5.2) * dustScale;
+            const layerMix = k % 2 === 0 ? 1.0 : 0.68;
+            const dist =
+              (startFootprintR + easeOut * 3.6 * unitWidthScale * dustScale) * layerMix;
             dustPuffs.push({
               id: `dropdust_${sp.id}_${dIdx}_${k}`,
               pos: {
                 x: dr.landX + Math.cos(ang) * dist,
-                y: gY + (0.35 + frac * 1.4) * dustScale,
+                y: gY + (0.55 + easeOut * (k % 2 === 0 ? 1.9 : 2.5)) * Math.max(0.6, dustScale) * Math.min(2.0, unitWidthScale),
                 z: dr.landZ + Math.sin(ang) * dist,
               },
               age: landAge,
-              size: (1.0 + frac * 1.9) * dustScale,
-              opacity: Math.max(0, (1 - frac) * 0.58 * Math.min(1.25, Math.max(0.35, dustScale))),
-              colorHex: dustColorHex,
+              size: (1.55 + easeOut * 2.75) * dustScale * unitWidthScale * (k % 2 === 0 ? 1.0 : 0.85),
+              opacity: Math.max(0, fadeAlpha * peakOpacity),
+              colorHex: dropDustColorHex,
             });
           }
-        }
-        if (landAge <= swDur) {
-          shockwaves.push({
-            id: `dropsw_${sp.id}_${dIdx}`,
-            actorId: sp.id,
-            pos: { x: dr.landX, y: gY + 0.08, z: dr.landZ },
-            age: landAge,
-            durationSec: swDur,
-            scale: 1.25 * dustScale,
-          });
         }
       }
     }
@@ -4772,6 +4781,7 @@ export function evaluateTacAtTime(
     if (!u || !u.visible) continue;
     const unitDrops = dropsByUnit.get(sp.id) ?? [];
     for (let i = 0; i < unitDrops.length; i++) {
+      if ((unitDrops[i].dust ?? 1.0) <= 0) continue;
       const tLand = unitDrops[i].tStart + unitDrops[i].dur;
       if (t >= tLand && tLand > latestDropSec) latestDropSec = tLand;
     }
@@ -5038,21 +5048,28 @@ export function evaluateTacAtTime(
       const hasExplicitSecondary = Boolean(activeCam.secondaryId && units[activeCam.secondaryId]);
       const explicitAll = !activeCam.primaryId || activeCam.primaryId.toLowerCase() === 'all';
       const isExplicitAirborne = !explicitAll && Boolean(uA && uA.pos.y > 3.5);
-      const groundUnits = Object.values(units).filter(
-        (u) => u.visible && u.team !== 'prop' && !u.isAirCrash && u.pos.y <= 3.5,
+      // Include explicit base units AND perimeter fence/wall/structure panels (exclude random scat_/for_ scatter)
+      const baseFootprintUnits = Object.values(units).filter(
+        (u) =>
+          u.visible &&
+          !u.isAirCrash &&
+          u.pos.y <= 3.5 &&
+          !u.id.startsWith('scat_') &&
+          !u.id.startsWith('for_'),
       );
-      const topdownPad = activeCam.pad ?? 1.12;
       const bypassClamp = Boolean(
         activeCam.free ||
           activeCam.alt !== undefined ||
           activeCam.dist !== undefined ||
           activeCam.pad !== undefined,
       );
+      const topdownPad = activeCam.pad ?? (activeCam.free ? 1.18 : 1.12);
       const resolveTopdownAlt = (rawAlt: number, minAlt: number, baseSpan: number): number => {
         const overrideAlt = activeCam.alt ?? activeCam.dist;
         if (overrideAlt !== undefined) return Math.max(2.0, overrideAlt);
+        if (bypassClamp) return Math.max(minAlt, rawAlt);
         const clampedMax = Math.max(minAlt, baseSpan * 1.35);
-        return bypassClamp ? Math.max(minAlt, rawAlt) : Math.max(minAlt, Math.min(rawAlt, clampedMax));
+        return Math.max(minAlt, Math.min(rawAlt, clampedMax));
       };
       if (hasExplicitSecondary && uB) {
         const mid: Vec3 = {
@@ -5078,11 +5095,11 @@ export function evaluateTacAtTime(
         const alt = resolveTopdownAlt(rawAlt, minAlt, baseSpan);
         camPos = { x: mid.x, y: mid.y + alt, z: mid.z + Math.max(1.8, alt * 0.12) };
         camTarget = mid;
-      } else if (explicitAll || (!isExplicitAirborne && groundUnits.length > 1)) {
-        // Full-base TOPDOWN: bound ALL spawned/active ground units with tight 1.12 default padding & baseSpan * 1.35 cap
+      } else if (explicitAll || activeCam.free || (!isExplicitAirborne && baseFootprintUnits.length > 1)) {
+        // Full-base TOPDOWN: bound ALL spawned/active ground units + fence panels with clean margins
         const pool =
-          groundUnits.length > 0
-            ? groundUnits
+          baseFootprintUnits.length > 0
+            ? baseFootprintUnits
             : Object.values(units).filter((u) => u.visible && u.team !== 'prop');
         if (pool.length > 0) {
           let minX = Infinity;
@@ -5248,13 +5265,13 @@ export function evaluateTacAtTime(
     }
   }
 
-  // Smooth gimbal drop-follow for OVER_SHOULDER / WIDE_LOW / HERO_LOW when targeting a unit mid-DROP_IN
+  // Smooth gimbal drop-follow for OVER_SHOULDER / WIDE_LOW / HERO_LOW when targeting a unit with DROP_IN
+  // Holds tight Box3 framing (~1.05 portrait fill) cleanly on the landed unit until the next CAM line starts
   const isDropFollowPreset =
     activeCam.preset === 'OVER_SHOULDER' ||
     activeCam.preset === 'WIDE_LOW' ||
     (activeCam.preset as string) === 'HERO_LOW';
   if (isDropFollowPreset && !activeCam.pos) {
-    const settleTailSec = 0.35;
     let dropUnit: EvaluatedTacUnit | null = null;
     let activeDrop: DropInInterval | null = null;
     const candidates: EvaluatedTacUnit[] = [];
@@ -5263,9 +5280,10 @@ export function evaluateTacAtTime(
     for (let ci = 0; ci < candidates.length; ci++) {
       const cand = candidates[ci];
       const uDrops = dropsByUnit.get(cand.id) ?? [];
-      for (let di = 0; di < uDrops.length; di++) {
+      for (let di = uDrops.length - 1; di >= 0; di--) {
         const d = uDrops[di];
-        if (t >= d.tStart && t <= d.tStart + d.dur + settleTailSec) {
+        // Match any DROP_IN that starts during this CAM cue or is still airborne when this CAM cue begins
+        if (t >= d.tStart && d.tStart + d.dur >= activeCam.t - 0.15) {
           dropUnit = cand;
           activeDrop = d;
           break;
@@ -5290,7 +5308,7 @@ export function evaluateTacAtTime(
       // Pure deterministic equivalent of lookAt.y = lerp(prev, unitY + boxH * 0.45, 0.25) at 60fps
       const stepDt = 1 / 60;
       let smoothLookY = sampleDropY(d.tStart) + targetCenterOffset;
-      const maxSteps = Math.min(240, Math.max(0, Math.floor((t - d.tStart) / stepDt)));
+      const maxSteps = Math.min(360, Math.max(0, Math.floor((t - d.tStart) / stepDt)));
       for (let s = 1; s <= maxSteps; s++) {
         const tau = Math.min(t, d.tStart + s * stepDt);
         const desiredY = sampleDropY(tau) + targetCenterOffset;
@@ -5303,11 +5321,11 @@ export function evaluateTacAtTime(
         smoothLookY = smoothLookY + (desiredY - smoothLookY) * remAlpha;
       }
 
-      // Tight live Box3 radius framing (~1.25 portrait fill factor) with HUD/caption headroom
-      const dropFillPad = safeAspect < 0.85 ? 1.25 : 1.18;
-      const paddedR = Math.max(1.2, dropMetrics.radius * dropFillPad);
+      // Close live Box3 radius framing (~1.05 portrait fill) held cleanly after touchdown until next CAM line
+      const dropFillPad = safeAspect < 0.85 ? 1.05 : 1.08;
+      const paddedR = Math.max(1.0, dropMetrics.radius * dropFillPad);
       const distByBox = Math.max(paddedR / Math.max(0.05, tanHalfV), paddedR / Math.max(0.05, tanHalfH));
-      const dist = Math.max(dropMetrics.radius * 1.45, distByBox);
+      const dist = Math.max(dropMetrics.radius * 1.2, distByBox);
 
       const dFwdX = Math.cos(dropUnit.yawRad);
       const dFwdZ = -Math.sin(dropUnit.yawRad);
@@ -5334,29 +5352,15 @@ export function evaluateTacAtTime(
       const gDirX = rawDirX / rawDirLen;
       const gDirZ = rawDirZ / rawDirLen;
 
-      const dropCamPos: Vec3 = {
+      camPos = {
         x: d.landX + gDirX * dist,
-        y: landY + Math.max(2.2, boxH * 0.55, dist * 0.14),
+        y: landY + Math.max(2.0, boxH * 0.55, dist * 0.14),
         z: d.landZ + gDirZ * dist,
       };
-      const dropCamTarget: Vec3 = {
+      camTarget = {
         x: d.landX,
         y: smoothLookY,
         z: d.landZ,
-      };
-
-      // Smoothly blend back into the preset pose during post-touchdown settle tail
-      const tLand = d.tStart + d.dur;
-      const blend = t <= tLand ? 1 : 1 - smooth01((t - tLand) / settleTailSec);
-      camPos = {
-        x: camPos.x + (dropCamPos.x - camPos.x) * blend,
-        y: camPos.y + (dropCamPos.y - camPos.y) * blend,
-        z: camPos.z + (dropCamPos.z - camPos.z) * blend,
-      };
-      camTarget = {
-        x: camTarget.x + (dropCamTarget.x - camTarget.x) * blend,
-        y: camTarget.y + (dropCamTarget.y - camTarget.y) * blend,
-        z: camTarget.z + (dropCamTarget.z - camTarget.z) * blend,
       };
     }
   }
